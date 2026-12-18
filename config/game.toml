@@ -267,8 +267,8 @@ XOnlineStartup                                       = 0
 [data]
 D3D_DeferredTextureState    = 0x234518  # XbSymbolDatabase
 D3D_Device                  = 0x234C60
-D3D_DirtyFlags              = 0
-D3D_FvfShader               = 0
+D3D_DirtyFlags              = 0x234510  # D3DDevice_SetTexture 0x22765F
+D3D_FvfShader               = 0x234B38  # D3DDevice_SetVertexShader 0x229E4A
 D3D_IndexData               = 0x23450C
 D3D_pDevice                 = 0x237740  # XbSymbolDatabase
 D3D_RenderState             = 0x234718  # XbSymbolDatabase
@@ -277,8 +277,7 @@ D3D_Streams                 = 0x234960
 DSound_StreamVtable         = 0x2BB644
 DSound_StreamVtable2        = 0x2BB638
 XPP_GamepadType             = 0x27AED4
-XPP_MemoryUnitType          = 0
-
+XPP_MemoryUnitType          = 0x27AE38  # XbSymbolDatabase g_DeviceType_MU
 # argument locations in API order for functions a link time code generated library compiled with another
 # convention: a register (eax ebx ecx edx esi edi ebp) or "stack" for the next stack slot, which the callee pops
 [abi]

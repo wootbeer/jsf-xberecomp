@@ -18,7 +18,8 @@
 - `xbe_recomp` on the game: 21,112 functions, 2.2 s.
 - All 64 generated partitions compile with clang on Linux (with change 1)
   and link into one shared object needing ~35 runtime symbols.
-- Not yet built or run on Windows.
+- Run 1 on Windows (owner): built, started, stopped at the XPP layout
+  (now filled).
 
 ## To do, in order
 
@@ -27,12 +28,14 @@
    - Render-state numbering: `runtime/gpu/state.h` has 4831's (deferred
      from 92, complex from 136). 4361's is 4134's (jsfrecomp notes: deferred
      Orta's - 10, complex Orta's - 19): needs a per-build table.
-   - `layout.toml`: only Push, BackBuffer, FrontBuffer, VBlankCallback are
-     known; the rest trap when first needed (the log names them). Re-derive
-     each from Jedi Starfighter's own setters.
+   - `layout.toml`: 30 values proven (each with its address). Still
+     unknown, trapping when first needed (the log names them): ZScale,
+     SuperSampleX/Y, Flags, BackBufferScale, AutoDepth, DisplayFlags,
+     VBlankCount, Field, GammaRamps, GammaPending, PixelShader_Definition,
+     DSOUND stream vtables and effects image.
    - 122 symbols still 0 (most are networking and Xbox Live, likely never
      called; Bink, DirectSound, some D3D, CRT math matter).
-3. `D3D_DirtyFlags`, `D3D_FvfShader`, `D3D_SimpleRenderStateEncode`
-   (jsfrecomp: `RS_ENCODE` 0x00282E80, indexed from state 0), XPP memory unit.
+3. `D3D_SimpleRenderStateEncode` (jsfrecomp: `RS_ENCODE` 0x00282E80,
+   indexed from state 0; check what the runtime expects).
 4. Then: signatures for 4361 (`xbe_symbols --sign`) so `build.bat` makes the
    config itself; widescreen, as jsfrecomp does.
