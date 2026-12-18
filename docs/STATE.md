@@ -35,7 +35,7 @@
      (4831's 92-126), complex 117-145 (4831's - 19, no SampleAlpha, then
      - 20); each complex setter's store checked. Texture-stage states number
      as 4831 (jsfrecomp renders with ColorOp 12, TexCoordIndex 28).
-   - `layout.toml`: 38 values proven (each with its address). Still
+   - `layout.toml`: 36 values proven, plus the 3 render-state keys (each with its address). Still
      unknown, trapping when first needed (the log names them): Flags
      (Begin/End, not mapped yet), BackBufferScale, AutoDepth, DisplayFlags,
      VBlankCount, Field, GammaRamps, GammaPending, PixelShader_Definition.
