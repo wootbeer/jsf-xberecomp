@@ -26,6 +26,11 @@
 - Run 1 on Windows (owner): built, started, stopped at the XPP layout
   (now filled). Run 2: built the game code on first start, stopped at
   D3D_SimpleRenderStateEncode (now filled, with the render-state numbering).
+  Run 3: D3D12 and audio up, black screen, crashed in the original
+  IDirectSoundBuffer_SetDopplerFactor on a host buffer (now mapped).
+- Library entry points the game calls directly, checked: DSOUND all mapped
+  now; D3D and XAPI ones left unmapped are ones the runtime does not
+  replace (they run on guest objects; the runtime reads their pushes).
 
 ## To do, in order
 

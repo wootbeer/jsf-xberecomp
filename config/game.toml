@@ -201,6 +201,7 @@ IDirectSoundBuffer_Release                           = 0x2451EE
 IDirectSoundBuffer_SetAllParameters                  = 0
 IDirectSoundBuffer_SetBufferData                     = 0x246C9E
 IDirectSoundBuffer_SetCurrentPosition                = 0x246028  # XbSymbolDatabase
+IDirectSoundBuffer_SetDopplerFactor                  = 0x24667C  # XbSymbolDatabase; game calls it (run 3 crashed in the original on a host buffer)
 IDirectSoundBuffer_SetEG                             = 0
 IDirectSoundBuffer_SetFilter                         = 0
 IDirectSoundBuffer_SetFormat                         = 0
