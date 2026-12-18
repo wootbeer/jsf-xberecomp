@@ -32,3 +32,11 @@ Stream_Buffer         = 0x8     # D3DDevice_SetStreamSource 0x229AC8 stores the 
 XPP_Current           = 0x0     # XGetDevices 0x27BC7F returns it
 XPP_Changed           = 0x4     # XGetDevices 0x27BC81 clears it, XGetDeviceChanges 0x27BC9F tests it
 XPP_Previous          = 0x8     # XGetDevices 0x27BC87 copies Current into it
+# D3DRENDERSTATETYPE: simple states 0-81 (D3DDevice_SetRenderStateNotInline 0x227C60 sends those through the encode
+# table at 0x282E80, whose entry 82 is no method); deferred from 82 (XbSymbolDatabase D3DRS_FogEnable; 4831's 92 on,
+# minus 10, through 4831's 126: D3D_LazySetPointParams 0x22FF00 reads the point states at 106-113); complex from 117,
+# each complex setter's store checked: SetRenderState_PSTextureModes 0x227C00 writes [117] ... LineWidth 0x228020
+# [138]; no SampleAlpha (no setter), Dxt1NoiseEnable 0x228090 writes [139] ... DoNotCullUncompressed 0x228CB0 [145]
+RenderState_Deferred      = 82
+RenderState_Complex       = 117
+RenderState_NoSampleAlpha = 1

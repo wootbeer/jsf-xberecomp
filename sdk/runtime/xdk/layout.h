@@ -180,3 +180,15 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_XPP_Previous
 #define XDK_XPP_Previous 0xFFFFFFFFu
 #endif
+// D3DRENDERSTATETYPE numbering, where the build's differs from 4831's (gpu/state.h): the first deferred and the first
+// complex state's index in the title's D3D__RenderState, and 1 where the build has no D3DRS_SAMPLEALPHA (complex
+// states after it one lower). Unknown is 4831's numbering.
+#ifndef XDK_RenderState_Deferred
+#define XDK_RenderState_Deferred 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_Complex
+#define XDK_RenderState_Complex 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_NoSampleAlpha
+#define XDK_RenderState_NoSampleAlpha 0xFFFFFFFFu
+#endif

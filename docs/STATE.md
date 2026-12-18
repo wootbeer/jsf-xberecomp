@@ -8,6 +8,11 @@
      aliases (Windows uses `/alternatename`) and host symbols use default
      visibility. No change on Windows.
   2. `xdk/4361/layout.toml`: new, partial (below).
+  3. `runtime/xdk/layout.h`, `runtime/xdk/d3d8.cpp`: layout keys
+     `RenderState_Deferred`, `RenderState_Complex`, `RenderState_NoSampleAlpha`
+     for an XDK numbering render states unlike 4831; the runtime keeps 4831's
+     inside and maps where it reads or writes the title's D3D__RenderState.
+     Unset (every other build), nothing changes.
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -19,15 +24,17 @@
 - All 64 generated partitions compile with clang on Linux (with change 1)
   and link into one shared object needing ~35 runtime symbols.
 - Run 1 on Windows (owner): built, started, stopped at the XPP layout
-  (now filled).
+  (now filled). Run 2: built the game code on first start, stopped at
+  D3D_SimpleRenderStateEncode (now filled, with the render-state numbering).
 
 ## To do, in order
 
 1. Owner: first Windows build and run; send the log.
 2. XDK 4361 differences the runtime assumes away:
-   - Render-state numbering: `runtime/gpu/state.h` has 4831's (deferred
-     from 92, complex from 136). 4361's is 4134's (jsfrecomp notes: deferred
-     Orta's - 10, complex Orta's - 19): needs a per-build table.
+   - Render states: done (change 3). 4361: simple 0-81, deferred 82-116
+     (4831's 92-126), complex 117-145 (4831's - 19, no SampleAlpha, then
+     - 20); each complex setter's store checked. Texture-stage states number
+     as 4831 (jsfrecomp renders with ColorOp 12, TexCoordIndex 28).
    - `layout.toml`: 30 values proven (each with its address). Still
      unknown, trapping when first needed (the log names them): ZScale,
      SuperSampleX/Y, Flags, BackBufferScale, AutoDepth, DisplayFlags,
@@ -35,7 +42,6 @@
      DSOUND stream vtables and effects image.
    - 122 symbols still 0 (most are networking and Xbox Live, likely never
      called; Bink, DirectSound, some D3D, CRT math matter).
-3. `D3D_SimpleRenderStateEncode` (jsfrecomp: `RS_ENCODE` 0x00282E80,
-   indexed from state 0; check what the runtime expects).
+3. (`D3D_SimpleRenderStateEncode` 0x282E80, indexed from state 0: done.)
 4. Then: signatures for 4361 (`xbe_symbols --sign`) so `build.bat` makes the
    config itself; widescreen, as jsfrecomp does.

@@ -119,6 +119,34 @@ constexpr hle::Va kRenderState = SYM(D3D_RenderState);            // [166]
 constexpr hle::Va kStreams = SYM(D3D_Streams);                    // [16] stride, offset, buffer
 constexpr hle::Va kSimpleEncode = SYM(D3D_SimpleRenderStateEncode);
 
+// The title's D3D__RenderState index of a state in gpu::State's (4831) numbering, kNoRs where the build has none;
+// the layout keys give an older build's numbering, unknown keeps 4831's
+constexpr uint32_t kNoRs = 0xFFFFFFFFu;
+constexpr uint32_t kRsDeferredAt = XDK_RenderState_Deferred != xdk::kUnknown ? XDK_RenderState_Deferred
+                                                                              : gpu::kRsDeferredFirst;
+constexpr uint32_t kRsComplexAt = XDK_RenderState_Complex != xdk::kUnknown ? XDK_RenderState_Complex
+                                                                            : gpu::kRsComplexFirst;
+constexpr bool kNoSampleAlpha = XDK_RenderState_NoSampleAlpha == 1;
+constexpr uint32_t GuestRs(uint32_t rs) {
+    if (rs < gpu::kRsDeferredFirst) return rs;
+    if (rs < gpu::kRsComplexFirst) {
+        uint32_t g = rs - gpu::kRsDeferredFirst + kRsDeferredAt;
+        return g < kRsComplexAt ? g : kNoRs;
+    }
+    if (rs >= gpu::kRsMax) return kNoRs;
+    if (kNoSampleAlpha && rs == gpu::kRsSampleAlpha) return kNoRs;
+    return rs - gpu::kRsComplexFirst + kRsComplexAt - (kNoSampleAlpha && rs > gpu::kRsSampleAlpha ? 1 : 0);
+}
+// and back: the state in gpu::State's numbering of a title's index at or past the deferred states, kNoRs if none
+constexpr uint32_t HostRs(uint32_t g) {
+    if (g < kRsDeferredAt) return kNoRs;
+    if (g < kRsComplexAt) return g - kRsDeferredAt + gpu::kRsDeferredFirst;
+    uint32_t rs = g - kRsComplexAt + gpu::kRsComplexFirst;
+    if (kNoSampleAlpha && rs >= gpu::kRsSampleAlpha) rs++;
+    return rs < gpu::kRsMax ? rs : kNoRs;
+}
+static_assert(GuestRs(gpu::kRsDeferredFirst) == kRsDeferredAt && HostRs(kRsComplexAt) == gpu::kRsComplexFirst);
+
 // CDevice fields mirrored so the recompiled getters and resource code see what the XDK would
 constexpr uint32_t kDevPush = XDK_CDevice_Push, kDevThreshold = XDK_CDevice_PushThreshold,
                    kDevBaseVertex = XDK_CDevice_BaseVertex, kDevIndexBuffer = XDK_CDevice_IndexBuffer,
@@ -228,7 +256,8 @@ uint32_t NewSurface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t bpp) {
 
 void SyncDeferred() {
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
-    for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) g_state.rs[i] = R32(kRenderState + i * 4);
+    for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++)
+        if (uint32_t g = GuestRs(i); g != kNoRs) g_state.rs[i] = R32(kRenderState + g * 4);
     for (int s = 0; s < 4; s++)
         for (uint32_t i = 0; i < gpu::kTssBumpEnvMat00; i++) g_state.tss[s][i] = R32(kTextureState + (s * kStageStates + i) * 4);
 }
@@ -263,7 +292,7 @@ void UpdateViewportConstants() {
 
 void SetComplex(uint32_t rs, uint32_t v) {
     g_state.rs[rs] = v;
-    W32(kRenderState + rs * 4, v);
+    if (uint32_t g = GuestRs(rs); g != kNoRs) W32(kRenderState + g * 4, v);
 }
 
 // The library's default render and texture stage states; its pushes land in the scratch buffer
@@ -728,12 +757,12 @@ HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
 
 HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     uint32_t rs = a[0], v = a[1];
-    if (rs < gpu::kRsDeferredFirst) {
+    if (rs < kRsDeferredAt) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
         SetSimple(method, v);
         W32(kRenderState + rs * 4, v);  // titles read their states back from the library's table
-    } else if (rs < gpu::kRsMax) {
-        SetComplex(rs, v);
+    } else if (uint32_t h = HostRs(rs); h != kNoRs) {
+        SetComplex(h, v);
     }
     return 0;
 }
