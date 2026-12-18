@@ -1,0 +1,6 @@
+# XDK 4361 (Star Wars Jedi Starfighter). Values proven in its default.xbe only; the rest stay unknown and trap.
+[layout]
+CDevice_Push          = 0x0
+CDevice_BackBuffer    = 0x207C  # D3DDevice_GetBackBuffer 0x2270E0 returns +0x207C for index 0
+CDevice_FrontBuffer   = 0x2080  # and +0x2080 for index -1
+CDevice_VBlankCallback = 0x2430 # XbSymbolDatabase D3DDevice::m_VBlankCallback
