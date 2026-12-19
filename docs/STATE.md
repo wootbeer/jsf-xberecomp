@@ -33,6 +33,9 @@
   ([functions], reasons there). More such misses may come one per run: of
   jsfrecomp's functions not found here, those stored as pointers in data
   were checked (642, nearly all mid-function branch targets, not added).
+  Run 5: no crash, sound and input, black screen. VBlankCount was unknown,
+  so the runtime never ran the vertical blank (count, event, the game's
+  callback); jsfrecomp: the game is paced on vblanks. Now filled.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).
@@ -45,10 +48,10 @@
      (4831's 92-126), complex 117-145 (4831's - 19, no SampleAlpha, then
      - 20); each complex setter's store checked. Texture-stage states number
      as 4831 (jsfrecomp renders with ColorOp 12, TexCoordIndex 28).
-   - `layout.toml`: 36 values proven, plus the 3 render-state keys (each with its address). Still
-     unknown, trapping when first needed (the log names them): Flags
-     (Begin/End, not mapped yet), BackBufferScale, AutoDepth, DisplayFlags,
-     VBlankCount, Field, GammaRamps, GammaPending, PixelShader_Definition.
+   - `layout.toml`: 39 values proven, plus the 3 render-state keys (each with its address). Still
+     unknown: Flags (Begin/End, not mapped), BackBufferScale, AutoDepth,
+     DisplayFlags (0x2454; the runtime writes 4831's mode bits there, not
+     proven for 4361), Field (0x2474, unused), PixelShader_Definition.
    - 122 symbols still 0 (most are networking and Xbox Live, likely never
      called; Bink, DirectSound, some D3D, CRT math matter).
 3. (`D3D_SimpleRenderStateEncode` 0x282E80, indexed from state 0: done.)

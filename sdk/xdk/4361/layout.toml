@@ -23,8 +23,14 @@ CDevice_PixelShader   = 0x370   # D3DDevice_SetPixelShader 0x22B344 stores the h
 CDevice_VertexShader  = 0x380   # D3DDevice_SetVertexShader 0x229E88 stores the current one
 CDevice_Viewport      = 0x9D0   # D3DDevice_SetViewport 0x22726B to 0x22728F stores X, Y, Width, Height, MinZ, MaxZ
 CDevice_ScreenSpaceOffset = 0x9E8 # D3DDevice_SetScreenSpaceOffset 0x227B33 stores x + offset, 0x227B43 y + offset at +4
-CDevice_VBlankCallback = 0x2430 # XbSymbolDatabase D3DDevice::m_VBlankCallback; next to the event below
-CDevice_VBlankEvent   = 0x2434  # D3DDevice_BlockUntilVerticalBlank 0x226A87 waits on it, 0x226A7B clears its SignalState
+# The display miniport object sits at device +0x2268 (its first field, the register base, is what the mode set
+# 0x22A5CD passes from +0x2268); its vertical blank handler 0x22EAF0 (ecx = the miniport) gives the rest:
+CDevice_VBlankCallback = 0x2430 # 0x22EBFE calls miniport + 0x1C8 with {count, flips, flags} (XbSymbolDatabase agrees)
+CDevice_VBlankCount   = 0x2460  # 0x22EB3F increments miniport + 0x1F8 every blank
+CDevice_VBlankEvent   = 0x2434  # D3DDevice_BlockUntilVerticalBlank 0x226A87 waits on it, 0x226A7B clears its SignalState;
+                                # the handler 0x22EBF8 sets it (miniport + 0x1CC)
+CDevice_GammaRamps    = 0x2484  # 0x22EA9A: ramp at miniport + 0x21C + index * 0x300, set on the blank after a flip
+CDevice_GammaPending  = 0x2A84  # 0x22EA8A tests miniport + 0x81C + index * 4 for 1, 0x22EAA9 clears it
 # D3D8 globals
 DirtyFlags_Texture    = 0x4800  # D3DDevice_SetTexture 0x227665 ors it into D3D__DirtyFlags
 TextureState_Stage    = 32      # D3DDevice_SetTextureStageStateNotInline 0x22858B: [stage * 32 + type] dwords
