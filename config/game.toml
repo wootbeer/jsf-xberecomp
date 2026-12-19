@@ -11,7 +11,19 @@ code_sections = [".text", "D3D", "D3DX", "XGRPH", "DSOUND", "BINK", "BINK32", "B
 library = "JediStarfighter.dll"  # <exe>.dll, which the executable delay loads
 
 # extra entry points
+# 0xC7102, 0xC7107, 0xC710C: a run of small virtual functions (two jmp thunks and mov eax, 0x3F39; ret) whose
+# neighbours the analysis found; each address is stored in the data as a pointer. Run 4 trapped on an indirect call
+# to 0xC710C from 0x1BEAE5.
+# 0x508C0: stored in the data as a pointer, starts after a ret, takes a stack argument.
+# 0x27B004 (XAPI device init, through a table) and 0x20786D (the CRT's x87 math dispatch): indirect call targets
+# observed at run time in jsfrecomp, missed here too.
 [functions]
+0x000C7102 = ""
+0x000C7107 = ""
+0x000C710C = ""
+0x000508C0 = ""
+0x0027B004 = ""
+0x0020786D = ""
 
 # functions the host replaces or calls by name, 0 where the image has none
 [symbols]

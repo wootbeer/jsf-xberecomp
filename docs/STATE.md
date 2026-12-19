@@ -28,6 +28,11 @@
   D3D_SimpleRenderStateEncode (now filled, with the render-state numbering).
   Run 3: D3D12 and audio up, black screen, crashed in the original
   IDirectSoundBuffer_SetDopplerFactor on a host buffer (now mapped).
+  Run 4: past that; trapped on an indirect call to 0xC710C, a virtual
+  function the analysis missed. Added with 5 more well-evidenced entries
+  ([functions], reasons there). More such misses may come one per run: of
+  jsfrecomp's functions not found here, those stored as pointers in data
+  were checked (642, nearly all mid-function branch targets, not added).
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).
