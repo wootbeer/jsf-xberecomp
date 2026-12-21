@@ -16,6 +16,9 @@
   4. `runtime/xdk/d3d8.cpp`: bring-up log lines (device created, the first
      three Swaps, the vertical blank's count, swaps and callback once a
      second for ten seconds). Drop once the game shows a picture.
+  5. `runtime/core/log.cpp`: `XBE_VERBOSE` set, a release build writes
+     Info and Warn lines too (it writes only Report and Error otherwise,
+     which is why run 6's log was empty).
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -41,6 +44,10 @@
   callback); jsfrecomp: the game is paced on vblanks. Now filled.
   Run 6: still black, no perf lines (XBE_PERF logs only on a present: not
   set, or no Swap). Change 4 added to tell.
+  Run 7: no new lines at all: release logs drop Info. Change 5. Sound
+  starts at 21.7 s, nothing after for a minute; the device is never
+  created (jsfrecomp: lec.reg, commline.txt, resource.pak, english.pak are
+  opened before CreateDevice, from 0x22314).
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).

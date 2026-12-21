@@ -52,7 +52,9 @@ void Init(const std::string& dir, const std::string& prefix, bool append) {
 const std::string& Path() { return g_path; }
 
 void Write(Level lv, const char* fmt, ...) {
-    if (!kVerbose && lv < Level::Error) return;
+    // XBE_VERBOSE set: a release build writes Info and Warn lines too (bring-up without a debug build)
+    static const bool verbose = std::getenv("XBE_VERBOSE") != nullptr;
+    if (!kVerbose && lv < Level::Error && !(verbose && lv >= Level::Info)) return;
     char msg[4096];
     va_list ap;
     va_start(ap, fmt);
