@@ -254,6 +254,16 @@ uint8_t ShadowDepthKind(uint32_t format) { return format == kFmtD16 || format ==
 uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 
 uint64_t MemSig(uint32_t data, uint32_t total) {
+    // a block running past the end of physical memory, where nothing is mapped, is hashed up to the end only
+    for (uint32_t base : {mem::kContiguousBase, mem::kWriteCombineBase}) {
+        uint64_t end = uint64_t(base) + mem::kPhysicalSize;
+        if (data >= base && data < end && data + uint64_t(total) > end) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+                LOGE("gpu: %u bytes at %08X run past guest memory, compared up to its end", total, data);
+            total = uint32_t(end - data);
+        }
+    }
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
     uint64_t sig = Hash(&total, sizeof(total));
     g_perf.sigs++;

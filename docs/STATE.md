@@ -22,6 +22,8 @@
   6. `runtime/gpu/texture.cpp`: Describe rejects (and logs, as an error,
      the first 16) a texture whose data runs past physical memory or
      starts in the unmapped space after it; its callers skip it.
+  7. `runtime/gpu/backend_common.cpp`: MemSig hashes a block running past
+     physical memory up to its end only, and logs it (16, as errors).
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -59,6 +61,9 @@
   Run 8's dump: a host thread crashed in MemSig hashing a bound texture's
   64-byte sample at guest 0x8400A761, past the 64 MB. Change 6 skips such
   a texture and logs its header, to find out what it is.
+  Run 9: blue screen after the movies (first picture), then the same
+  crash at the same 0x8400A761, with no texture logged: it is a render
+  target or surface. Change 7 guards MemSig itself and logs the block.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).
