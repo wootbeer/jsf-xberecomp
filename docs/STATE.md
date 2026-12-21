@@ -48,6 +48,11 @@
   starts at 21.7 s, nothing after for a minute; the device is never
   created (jsfrecomp: lec.reg, commline.txt, resource.pak, english.pak are
   opened before CreateDevice, from 0x22314).
+  Run 8 (XBE_VERBOSE): device created, 110 swaps by 8 s, both intro
+  movies, then the attract demo loads (dialog, spacedemo.wav) and it
+  crashes on a host thread (no guest exception line). MakeSpace from
+  0x228E7D: D3DVertexBuffer_Lock (0x228E60, ret 0x14) pushing 0x1710;
+  its D3D_BlockOnNonSurfaceResource (0x22CC70) now mapped.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).
