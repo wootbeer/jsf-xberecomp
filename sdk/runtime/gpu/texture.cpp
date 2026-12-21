@@ -273,6 +273,26 @@ const FormatInfo& Format(uint32_t f) {
     return f < table.size() ? *table[f] : kUnknown;
 }
 
+namespace {
+// a texture whose data runs past the end of physical memory, or starts in the unmapped space after it, is a
+// header the title has not filled yet or a misread one: drawing it would read outside guest memory
+bool InGuestMemory(uint32_t header, const TextureDesc& d) {
+    uint64_t start = d.data, end = start + TotalSize(d);
+    bool bad = false;
+    for (uint64_t base : {uint64_t(mem::kContiguousBase), uint64_t(mem::kWriteCombineBase)})
+        if (start >= base && start < base + mem::kPhysicalSize) bad = end > base + mem::kPhysicalSize;
+    if (start >= mem::kContiguousBase + mem::kPhysicalSize && start < mem::kSystemBase) bad = true;
+    static std::atomic<int> logged{0};
+    if (bad && logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+        using namespace kernel;
+        LOGE("texture: header %08X (common %08X, data %08X, format %08X, size %08X) is %llu bytes at %08X, "
+                  "past guest memory: not drawn", header, R32(header), R32(header + 4), R32(header + 12),
+                  R32(header + 16), (unsigned long long)(end - start), d.data);
+    }
+    return !bad;
+}
+}  // namespace
+
 bool Describe(uint32_t header, TextureDesc& d) {
     using namespace kernel;
     if (!header) return false;
@@ -301,7 +321,7 @@ bool Describe(uint32_t header, TextureDesc& d) {
         d.linear = !Format(d.format).swizzled && !Format(d.format).compressed;
         d.pitch = d.width * Format(d.format).bits / 8;
     }
-    return true;
+    return InGuestMemory(header, d);
 }
 
 bool DescribeSurface(const Surface& s, TextureDesc& d) {

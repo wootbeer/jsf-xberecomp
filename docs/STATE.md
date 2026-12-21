@@ -19,6 +19,9 @@
   5. `runtime/core/log.cpp`: `XBE_VERBOSE` set, a release build writes
      Info and Warn lines too (it writes only Report and Error otherwise,
      which is why run 6's log was empty).
+  6. `runtime/gpu/texture.cpp`: Describe rejects (and logs, as an error,
+     the first 16) a texture whose data runs past physical memory or
+     starts in the unmapped space after it; its callers skip it.
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -53,6 +56,9 @@
   crashes on a host thread (no guest exception line). MakeSpace from
   0x228E7D: D3DVertexBuffer_Lock (0x228E60, ret 0x14) pushing 0x1710;
   its D3D_BlockOnNonSurfaceResource (0x22CC70) now mapped.
+  Run 8's dump: a host thread crashed in MemSig hashing a bound texture's
+  64-byte sample at guest 0x8400A761, past the 64 MB. Change 6 skips such
+  a texture and logs its header, to find out what it is.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).
