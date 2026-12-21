@@ -13,6 +13,9 @@
      for an XDK numbering render states unlike 4831; the runtime keeps 4831's
      inside and maps where it reads or writes the title's D3D__RenderState.
      Unset (every other build), nothing changes.
+  4. `runtime/xdk/d3d8.cpp`: bring-up log lines (device created, the first
+     three Swaps, the vertical blank's count, swaps and callback once a
+     second for ten seconds). Drop once the game shows a picture.
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -36,6 +39,8 @@
   Run 5: no crash, sound and input, black screen. VBlankCount was unknown,
   so the runtime never ran the vertical blank (count, event, the game's
   callback); jsfrecomp: the game is paced on vblanks. Now filled.
+  Run 6: still black, no perf lines (XBE_PERF logs only on a present: not
+  set, or no Swap). Change 4 added to tell.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).

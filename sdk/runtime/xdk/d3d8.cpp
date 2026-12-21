@@ -383,6 +383,9 @@ void VerticalBlank(X86Context& ctx) {
             CallGuest(ctx, callback, {info});
         }
         shown = swaps;
+        // bring-up: the first ten seconds, how far the title gets
+        if (count % 60 == 0 && count <= 600)
+            LOGI("d3d: vertical blank %u, %u swaps, callback %08X", count, swaps, Dev(XDK_CDevice_VBlankCallback));
         // the title clears the event in its own memory before a wait, which the host object does not see
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         ResetEvent(*event);
@@ -427,6 +430,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
         for (uint32_t i = 0; i < 256; i++) ramp[i] = ramp[256 + i] = ramp[512 + i] = uint8_t(i);
     }
     if (HAS(D3D_FvfShader) && XDK_CDevice_VertexShader != xdk::kUnknown) SetDev(XDK_CDevice_VertexShader, SYM(D3D_FvfShader));
+    LOGI("d3d: device created, vertical blank %s", kVBlank ? "run by the host" : "not run (VBlankCount, VBlankEvent or VBlankCallback unknown)");
     if (kVBlank) {
         // notification event, signalled
         SetDev(XDK_CDevice_VBlankEvent, 0x00040000);
@@ -670,6 +674,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_presents++;
+    LOG_FIRST(3, "d3d: Swap %u", g_presents);
     // the kept display is shown until the title presents its own
     kernel::SetSavedDataAddress(0);
     // the ramp an inlined SetGammaRamp left for the vertical blank that shows this swap
