@@ -674,7 +674,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_presents++;
-    LOG_FIRST(3, "d3d: Swap %u", g_presents);
+    LOG_FIRST(3, "d3d: Swap %u", g_presents.load());
     // the kept display is shown until the title presents its own
     kernel::SetSavedDataAddress(0);
     // the ramp an inlined SetGammaRamp left for the vertical blank that shows this swap
