@@ -252,6 +252,10 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
 
 // targets
 uint64_t MemSig(uint32_t data, uint32_t total);
+// bytes of a depth target in guest memory: 2 a texel for the 16 bit formats, else 4
+uint32_t DepthTargetBytes(const Surface& s, uint32_t gw, uint32_t gh);
+// a color surface with no memory (Data 0) but a format: the title draws depth only through it (a shadow map)
+inline bool NoColorMemory(const Surface& s, bool depth) { return !depth && s.header && !s.data; }
 bool Changed(const TargetBase& t);
 bool LatchCpuWrite(TargetBase& t);
 // LatchCpuWrite for the target a draw binds: skipped while it is the same one with no lock since

@@ -776,7 +776,7 @@ uint64_t D3D11Backend::SizedTargetKey(uint32_t data, bool depth, uint32_t gw, ui
 
 // the surface's target at its size, null when there is none
 Target* D3D11Backend::FindTarget(const Surface& s, bool depth) {
-    if (!s.header) return nullptr;
+    if (!s.header || NoColorMemory(s, depth)) return nullptr;
     uint32_t data = mem::VirtualFromPhysical(s.data);
     uint32_t gw;
     uint32_t gh;
@@ -789,7 +789,7 @@ Target* D3D11Backend::FindTarget(const Surface& s, bool depth) {
 
 // the surface's target, made again at its size when that changed
 Target* D3D11Backend::EnsureTarget(const Surface& s, bool depth) {
-    if (!s.header) return nullptr;
+    if (!s.header || NoColorMemory(s, depth)) return nullptr;
     uint32_t data = mem::VirtualFromPhysical(s.data);
     uint32_t gw;
     uint32_t gh;
@@ -809,7 +809,7 @@ Target* D3D11Backend::EnsureTarget(const Surface& s, bool depth) {
     if (!CreateTargetResource(t) || !CreateTargetViews(t)) return nullptr;
     g_perf.targets++;
     t.data = data;
-    t.bytes = depth ? gw * gh * 4 : GuestPitch(gw) * gh;
+    t.bytes = depth ? DepthTargetBytes(s, gw, gh) : GuestPitch(gw) * gh;
     t.epoch = DirtyEpoch(data);
     t.sig = MemSig(data, t.bytes);
     auto& ref = targets_[key] = std::move(t);

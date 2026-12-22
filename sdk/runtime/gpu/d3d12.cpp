@@ -901,7 +901,7 @@ D3D12Backend::TargetSlot D3D12Backend::FindTargetSlot(const Surface& s, bool dep
 
 // the surface's target at its size, null when there is none
 Target* D3D12Backend::FindTarget(const Surface& s, bool depth) {
-    if (!s.header) return nullptr;
+    if (!s.header || NoColorMemory(s, depth)) return nullptr;
     uint64_t alt = 0;
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
@@ -912,7 +912,7 @@ Target* D3D12Backend::FindTarget(const Surface& s, bool depth) {
 
 // the surface's target, made again at its size when that changed
 Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
-    if (!s.header) return nullptr;
+    if (!s.header || NoColorMemory(s, depth)) return nullptr;
     uint64_t alt = 0;
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
@@ -929,7 +929,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     if (!CreateTargetView(t)) return nullptr;
     t.data = slot.data;
     t.bytes = GuestPitch(slot.gw) * slot.gh;
-    if (depth) t.bytes = slot.gw * slot.gh * 4;
+    if (depth) t.bytes = DepthTargetBytes(s, slot.gw, slot.gh);
     t.epoch = DirtyEpoch(slot.data);
     t.sig = MemSig(slot.data, t.bytes);
     auto& ref = targets_[slot.key] = std::move(t);

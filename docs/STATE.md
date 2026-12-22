@@ -24,6 +24,10 @@
      starts in the unmapped space after it; its callers skip it.
   7. `runtime/gpu/backend_common.cpp`: MemSig hashes a block running past
      physical memory up to its end only, and logs it (16, as errors).
+  8. `runtime/gpu/backend_common.*`, `d3d12.cpp`, `d3d11.cpp`,
+     `vulkan.cpp`: a color surface with Data 0 (no memory, depth only:
+     JSF's shadow pass) gets no color target; a depth target's guest size
+     is 2 bytes a texel for D16/F16 formats (was always 4).
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -64,6 +68,12 @@
   Run 9: blue screen after the movies (first picture), then the same
   crash at the same 0x8400A761, with no texture logged: it is a render
   target or surface. Change 7 guards MemSig itself and logs the block.
+  Run 10: picture! Attract demo flickers (whole objects missing in every
+  other frame), the menu works, in a mission the world is black under a
+  drawn HUD. Log: 8388608 bytes at 0x8386C000, the 2048x1024 LIN_D16
+  shadow map sized at 4 bytes a texel. The shadow pass's color surface
+  has Data 0 (jsfrecomp): it became a 2048x1024 color target at
+  0x80000000, over the game's own memory. Change 8.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).

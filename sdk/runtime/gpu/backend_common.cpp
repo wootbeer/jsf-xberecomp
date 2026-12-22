@@ -253,6 +253,10 @@ uint8_t ShadowDepthKind(uint32_t format) { return format == kFmtD16 || format ==
 // bytes per row of a 32 bit surface in guest memory, rounded to 64
 uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 
+uint32_t DepthTargetBytes(const Surface& s, uint32_t gw, uint32_t gh) {
+    return gw * gh * (Format((s.format >> 8) & 0xFF).bits == 16 ? 2 : 4);
+}
+
 uint64_t MemSig(uint32_t data, uint32_t total) {
     // a block running past the end of physical memory, where nothing is mapped, is hashed up to the end only
     for (uint32_t base : {mem::kContiguousBase, mem::kWriteCombineBase}) {
