@@ -74,6 +74,13 @@
   shadow map sized at 4 bytes a texel. The shadow pass's color surface
   has Data 0 (jsfrecomp): it became a 2048x1024 color target at
   0x80000000, over the game's own memory. Change 8.
+  Run 11-12: change 8 caught only the shadow surface (B0024EC0). Run 12's
+  F3 captures: every draw has color write mask 0 (Bink frame drawn from a
+  good texture, menu left at its clear color). D3D_InitDefaultState
+  (0x22CE80, called by CDevice::Init 0x22D5A0) was unmapped, since 4831's
+  signature does not match, so no default states, ColorWriteEnable
+  included, were ever set. Mapped in the config. Sound effects missing
+  (voices and music play): next, after the picture.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).
