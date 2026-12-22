@@ -81,6 +81,15 @@
   signature does not match, so no default states, ColorWriteEnable
   included, were ever set. Mapped in the config. Sound effects missing
   (voices and music play): next, after the picture.
+  Run 13: menus and HUD draw. The mission's world is missing as draws, not
+  as pixels: about 85 draws a frame, then 36-42 (the HUD alone) once it is
+  black; a title-screen capture had its background tiles missing too.
+  The CRT's x87 math branches on the flag its argument helper (0x207971)
+  returns, which recompiled code does not carry across ret: only asin
+  and acos were mapped to the runtime's host math. Now also cos, sin,
+  sqrt, tan, log, log10 (bodies found by their shared opening, each
+  entered as asin is). atan and pow (body 0x20547C, two arguments): not
+  yet.
 - Library entry points the game calls directly, checked: DSOUND all mapped
   now; D3D and XAPI ones left unmapped are ones the runtime does not
   replace (they run on guest objects; the runtime reads their pushes).
