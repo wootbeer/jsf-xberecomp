@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -255,6 +256,17 @@ uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 
 uint32_t DepthTargetBytes(const Surface& s, uint32_t gw, uint32_t gh) {
     return gw * gh * (Format((s.format >> 8) & 0xFF).bits == 16 ? 2 : 4);
+}
+
+bool NoColorMemory(const Surface& s, bool depth) {
+    if (depth || !s.header || s.data) return false;
+    // bring-up: which surfaces take this way (JSF's shadow pass should be the only one)
+    static std::mutex m;
+    static std::unordered_set<uint32_t> seen;
+    std::lock_guard lock(m);
+    if (seen.size() < 16 && seen.insert(s.header).second)
+        LOGE("gpu: color surface %08X has no memory (format %08X, size %08X): depth only", s.header, s.format, s.size);
+    return true;
 }
 
 uint64_t MemSig(uint32_t data, uint32_t total) {
