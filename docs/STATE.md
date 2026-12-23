@@ -24,6 +24,22 @@
   6. `runtime/gpu/backend_common.*`, the three renderers: a color surface
      with Data 0 (JSF's shadow pass) gets no color target; a D16/F16 depth
      target is 2 bytes a texel in guest memory (was 4).
+  7. `runtime/gpu/render_hooks.h`, `runtime/xdk/d3d8.cpp`: a render hook,
+     TitleCall, is told what range of vertices a draw takes.
+
+## Widescreen (jsfrecomp's design; not yet run on Windows)
+
+- `src/common/widescreen.cpp` changes the draws, on the title's thread;
+  `src/game/widescreen_hooks.cpp` the culling, the target markers' edge
+  test, and the end of the frame. The frame stays 640x480 and is shown
+  wide: 3D gets a wider view, HUD pieces are narrowed about the middle (or
+  the screen's sides), full-width 2D stretches, menus and movies are 4:3.
+- F10: ASPECT RATIO (automatic, 4:3, 16:9, 21:9), HUD POSITION.
+- What a frame is (play, a screen over play, a menu) is known from the one
+  before: a new screen's first frame is drawn by the old rules. jsfrecomp
+  redid that frame; here its draws are already with the renderer.
+- Known, as in jsfrecomp: the sun's glow goes out near the wide screen's
+  sides, as the game takes it for off its 4:3 screen.
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -56,7 +72,7 @@
 1. Owner: play on through the campaign; F3 captures (which now also list
    skipped draws and why) at anything wrong, F4 captures sound.
 2. Send our `sdk/` changes upstream; drop the bring-up log lines (change 2).
-3. Widescreen, as jsfrecomp does.
+3. Owner: try widescreen (above).
 4. Other systems: decide whether the port is worth it against jsfrecomp.
 5. Effects 2 to 5 of the DSP image are not reproduced (log); listen for it.
    Symbols still 0 are networking, or not called by the game.

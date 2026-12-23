@@ -153,6 +153,9 @@ public:
 
     // on the title's thread, as it calls Direct3D
 
+    // before every TitleDraw, what the call draws: count vertices from start on, or count 16 bit indices, which add to
+    // State::base_vertex. For vertices given in the call, start is 0
+    virtual void TitleCall(uint32_t /*prim*/, uint32_t /*start*/, uint32_t /*count*/, const uint8_t* /*indices*/) {}
     // a draw may change the state, gpu::MarkSimple for its simple ones, and vertices the title gave in the call (null
     // for vertex buffers, stride bytes apiece); false leaves the draw out
     virtual bool TitleDraw(State&, std::vector<uint32_t>* /*vertices*/, uint32_t /*stride*/) { return true; }
