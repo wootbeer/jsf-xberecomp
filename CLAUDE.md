@@ -16,8 +16,9 @@ it proves worth it. **Start each session by reading `docs/STATE.md`.**
 - **Never edit generated code.** Fix the config, `sdk/` (list every change
   to it in `docs/STATE.md`, to send upstream) or override in `src/game/`
   (`X86_FUNC(sub_XXXXXXXX)`, original as `__imp__sub_XXXXXXXX`).
-- Every value in `sdk/xdk/4361/layout.toml` is proven in Jedi Starfighter's
-  own code, with the address in a comment; none copied from another XDK.
+- `sdk/xdk/4361/layout.toml` is upstream's (addresses in its comments are
+  Burnout's), each value checked in Jedi Starfighter's own code. Prove any
+  value added or changed there the same way; none copied from another XDK.
 - jsfrecomp (`docs/jsf-facts.md`, its hooks' addresses) is our own and may
   be used; other third-party projects (Cxbx-Reloaded, xemu): facts only.
 - Accuracy over speed; minimal fixes explained in commit messages.

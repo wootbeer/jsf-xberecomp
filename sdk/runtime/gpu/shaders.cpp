@@ -55,6 +55,8 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 lt[56];
     float4 rtshift;
     float4 zparams;
+    float4 attr[16];
+    float4 quadb;
 };
 )";
 
@@ -133,7 +135,7 @@ std::string Src(const Tok& k, int which, uint16_t regs) {
         base = reg == 12 ? "oPos" : F("R%u", reg);
     } else if (mux == 2) {
         uint32_t v = k.f(1, 9, 4);
-        base = (regs >> v) & 1 ? F("i.v%u", v) : (v == 3 ? "float4(1,1,1,1)" : "float4(0,0,0,1)");
+        base = (regs >> v) & 1 ? F("i.v%u", v) : F("attr[%u]", v);
     } else {
         uint32_t cr = k.f(1, 13, 8);
         base = k.f(3, 1, 1) ? F("c[clamp(a0 + %u, 0, 191)]", cr) : F("c[%u]", cr);
@@ -257,7 +259,7 @@ const char* kVsPrologue = R"(
     int a0 = 0;
     // precise: EQUAL depth passes need bit exact positions
     precise float4 R0 = 0, R1 = 0, R2 = 0, R3 = 0, R4 = 0, R5 = 0, R6 = 0, R7 = 0, R8 = 0, R9 = 0, R10 = 0, R11 = 0;
-    precise float4 oPos = 0;
+    precise float4 oPos = float4(0, 0, 0, 1);
     precise float4 clip_zv = 0, clip_zr = 0, clip_wv = 1, clip_wr = 0;  // the vector and row of each dp4
     float4 oD0 = float4(0, 0, 0, 1), oD1 = 0, oB0 = float4(0, 0, 0, 1), oB1 = 0, oFog = 0, oPts = 1;
     float4 oT0 = float4(0, 0, 0, 1), oT1 = float4(0, 0, 0, 1), oT2 = float4(0, 0, 0, 1), oT3 = float4(0, 0, 0, 1);
@@ -377,12 +379,13 @@ struct Ps {
     }
 };
 
-// a dot stage's operand: the source stage's rgb, raw or read back as signed bytes
+// a dot stage's operand: the source stage's rgb, raw or read back as signed bytes, or its two 16 bit halves
 std::string DotInput(uint32_t map, uint32_t src) {
     switch (map) {
         case 1: return F("sbyte(t%u.rgb, 128, 128, 127)", src);        // offset by 128
         case 2: return F("sbyte(t%u.rgb, -0.5, 255.5, 127.5)", src);  // two's complement, (2b + 1) / 255
         case 3: return F("sbyte(t%u.rgb, 0, 256, 127)", src);         // two's complement
+        case 4: return F("hilo(t%u)", src);                           // HILO_1
         default: return F("t%u.rgb", src);
     }
 }
@@ -394,6 +397,8 @@ std::string TexUv(const TexInfo& t, int i, const std::string& uv) {
     if (t.rect) n += F(" / texsize[%d].xy", i);
     n += F(" + texsize[%d].zw", i);
     if (!(t.flags & kTexTarget)) return n;
+    // a shadow map is not laid over the screen: its casters' half pixel is half a texel of its own
+    if (t.shadow) return n + F(" - 0.5 / texsize[%d].xy", i);
     std::string step = "ddx(" + n + ") + ddy(" + n + ")";
     return n + F(" + rtshift[%d] * (", i) + step + ")";
 }
@@ -474,9 +479,25 @@ std::string TexFetch(const PixelKey& k, int i) {
     }
 }
 
+// the stage samples its texture
+bool Fetches(const PixelKey& k, int i) {
+    uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
+    return m && m != 4 && m != 5 && m != 0xA && m != 0x11;
+}
+
+// signed channels were filtered with their top bit flipped, readers expect the bytes as stored
+std::string UnflipSigns(const TexInfo& t, int i) {
+    uint32_t sign = t.flags / kTexSign;
+    if (!sign) return {};
+    return F("t%d = unflip(t%d, float4(%u, %u, %u, %u));\n", i, i, sign >> 1 & 1, sign >> 2 & 1, sign >> 3 & 1, sign & 1);
+}
+
 const char* kPsSbyte = R"(
 // unorm to byte b, less lo under 128 or hi from 128, over d
 float3 sbyte(float3 u, float lo, float hi, float d) { float3 b = u * 255; return (b - (b >= 128 ? hi : lo)) / d; }
+float4 unflip(float4 u, float4 sign) { float4 b = u * 255; return (b + sign * (b >= 128 ? -128 : 128)) / 255; }
+// the texel's high word (alpha, red) and low word (green, blue) over 0..1, then 1
+float3 hilo(float4 t) { float4 b = round(t * 255); return float3(b.a * 256 + b.r, b.g * 256 + b.b, 65535) / 65535; }
 )";
 const char* kPsTail = R"(float4 spreadtap(Texture2D t, SamplerState s, float2 uv, float4 w, float m) {
     float4 c = 0;
@@ -641,19 +662,21 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
     k.flat = s.simple[kMShadeMode >> 2] == 0x1D00;  // D3DSHADE_FLAT
     k.two_sided = s.rs[kRsTwoSidedLighting] != 0;
     k.alphatest = s.simple[kMAlphaTestEnable >> 2] != 0;
-    if (s.ps) {
-        const uint32_t* d = s.ps->def;
+    k.variant = Hooks().PixelVariant(s);
+    auto reg = [&](uint32_t method) { return s.simple[method >> 2]; };
+    // SetPixelShader loads the definition into the combiner registers, a title may also write them without a shader
+    if (s.ps || reg(kMPsCombinerCount)) {
         k.programmable = 1;
-        // D3DPIXELSHADERDEF dwords: alpha inputs 0, final 8 and 9, alpha outputs 26, rgb inputs 34, compare mode 42, rgb outputs 45, count 53, dot mapping 55, input texture 56
-        k.count = d[53];
-        for (int i = 0; i < 8; i++) {
-            k.a_in[i] = d[i];
-            k.a_out[i] = d[26 + i];
-            k.rgb_in[i] = d[34 + i];
-            k.rgb_out[i] = d[45 + i];
+        k.count = reg(kMPsCombinerCount);
+        uint32_t stages = std::min<uint32_t>(k.count & 0xFF, 8);
+        for (uint32_t i = 0; i < stages; i++) {
+            k.a_in[i] = reg(kMPsAlphaInputs + i * 4);
+            k.a_out[i] = reg(kMPsAlphaOutputs + i * 4);
+            k.rgb_in[i] = reg(kMPsRgbInputs + i * 4);
+            k.rgb_out[i] = reg(kMPsRgbOutputs + i * 4);
         }
-        k.final_abcd = d[8];
-        k.final_efg = d[9];
+        k.final_abcd = reg(kMPsFinalAbcd);
+        k.final_efg = reg(kMPsFinalEfgh);
         // the stage modes follow the bound textures, as D3D's lazy shader stage setup does
         uint32_t modes = s.rs[kRsPsTextureModes];
         for (int i = 0; i < 4; i++) {
@@ -664,9 +687,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
             else if (m == 0xD || m == 0xE) m = t.kind == kTexCube ? 0xE : 0xD;
             k.tex_modes |= m << (i * 5);
         }
-        k.dot_mapping = d[55];
-        k.input_texture = d[56];
-        k.compare_mode = d[42];
+        k.dot_mapping = reg(kMPsDotMapping);
+        k.input_texture = reg(kMPsInputTexture);
+        k.compare_mode = reg(kMPsCompareMode);
         return k;
     }
     // the console's stages divide by q; a vertex program's q is its own
@@ -743,6 +766,35 @@ bool SeparableClipDepth(const std::vector<uint32_t>& prog) {
         if (k.f(3, 0, 1)) break;
     }
     return z == 1 && w == 1;
+}
+
+constexpr uint32_t kMuxInput = 2;
+constexpr uint32_t kOpMov = 1;                             // MAC and ILU
+constexpr uint32_t kOutTexcoord0 = 9, kOutTexcoord3 = 12;  // kOut
+
+// the instruction writes a texture coordinate that is not a plain copy of an input register
+bool MovesTexcoord(const Tok& k) {
+    uint32_t out = k.f(3, 3, 8) & 0xF;
+    bool to_output = k.f(3, 12, 4) && k.f(3, 11, 1);
+    if (!to_output || out < kOutTexcoord0 || out > kOutTexcoord3) return false;
+    // an output takes the ILU's result (operand C) or the MAC's (a mov reads operand A)
+    bool use_ilu = k.f(3, 2, 1) == 1;
+    uint32_t op = use_ilu ? k.f(1, 25, 3) : k.f(1, 21, 4);
+    uint32_t mux = use_ilu ? k.f(3, 28, 2) : k.f(2, 26, 2);
+    bool negated = use_ilu ? k.f(2, 10, 1) : k.f(1, 8, 1);
+    bool writes = op && (use_ilu || op != kMacArl);
+    return writes && (op != kOpMov || mux != kMuxInput || negated);
+}
+
+bool ProgramMovesTexcoords(const State& s) {
+    if (!(s.vs_handle & 1) || !s.vs) return false;
+    const std::vector<uint32_t>& prog = s.vs->program;
+    for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
+        Tok k{&prog[n]};
+        if (MovesTexcoord(k)) return true;
+        if (k.f(3, 0, 1)) break;  // last instruction
+    }
+    return false;
 }
 
 // at the dp4 or dph of clip z or w, the epilogue's copy of its vector and row
@@ -882,8 +934,8 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    oD0 = float4(me.rgb + ma.rgb * (amb.rgb + la) + md.rgb * ld, md.a);\n";
         s += (f.light & 2) ? "    oD1 = float4(ms.rgb * ls, ms.a);\n" : "    oD1 = float4(0,0,0,0);\n";
     } else {
-        s += "    oD0 = " + v(3, "float4(1,1,1,1)") + ";\n";
-        s += "    oD1 = " + v(4, "float4(0,0,0,0)") + ";\n";
+        s += "    oD0 = " + v(3, "attr[3]") + ";\n";
+        s += "    oD1 = " + v(4, "attr[4]") + ";\n";
     }
     s += "    oB0 = oD0;\n    oB1 = oD1;\n";
     for (int t = 0; t < 4; t++) {
@@ -948,11 +1000,10 @@ std::string PixelHlsl(const PixelKey& k) {
         for (int i = 0; i < 4; i++) {
             body += TexFetch(k, i);
             body += Hooks().Fetched(k.tex[i], i);
+            if (Fetches(k, i)) body += UnflipSigns(k.tex[i], i);
         }
         for (int i = 0; i < 4; i++) {
-            uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
-            bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
-            if (fetch && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
+            if (Fetches(k, i) && ((k.alphakill >> i) & 1)) body += F("if (t%d.a == 0) discard;\n", i);
         }
         uint32_t mode0 = k.tex_modes & 0x1F;
         body += F("float4 r0 = float4(0, 0, 0, %s), r1 = 0;\n", mode0 ? "t0.a" : "1");
@@ -1002,6 +1053,7 @@ std::string PixelHlsl(const PixelKey& k) {
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);
             body += Hooks().Fetched(t, i);
+            body += UnflipSigns(t, i);
             if ((k.alphakill >> i) & 1) body += F("if (t%d.a == 0) discard;\n", i);
             const char* dst = f[8] == 5 ? "tmp" : "cur";
             std::string rgb = FfOp(f[0], FfArg(f[1], i, false), FfArg(f[2], i, false), FfArg(f[3], i, false), i, false);
@@ -1014,35 +1066,83 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.alphatest) body += "alphatest(outc.a);\n";
     body += Hooks().Output() + "return outc;\n}\n";
     s += body;
-    return k.quad ? QuadHlsl(std::move(s)) : s;
+    if (k.variant) s = Hooks().Pixel(std::move(s), k.variant);
+    return k.quad ? QuadHlsl(std::move(s), &k) : s;
 }
 
-// the vertex shader hands on the pixel position as drawn and as pulled (e), the pixel shader takes the stretch back out
 std::string QuadHlsl(std::string s) {
+    return QuadHlsl(std::move(s), nullptr);
+}
+
+// The vertex shader hands on the pixel position as drawn and as pulled (e) and its position input (a). The pixel shader
+// takes the stretch back out. The console drew the quad's pixel centres only, so a host pixel past the first or last of
+// them reads what that centre read: further out a linear filter takes in texels the console never sampled.
+std::string QuadHlsl(std::string s, const PixelKey* k) {
     auto sub = [&](const char* at, const char* before, const char* after) {
         size_t p = s.find(at);
         if (p != std::string::npos) s.replace(p, std::strlen(at), std::string(before) + at + after);
     };
-    sub("    float fogamt : TEXCOORD4;\n", "", "    noperspective float4 e : TEXCOORD5;\n");
-    sub("    if (surf.w == 0 && abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;\n", "    o.e.xy = p.xy;\n", "");
+    bool position = s.find("    float4 v0") != std::string::npos;  // the vertex shader has input register 0
+    const char* drawn = position ? "    o.e.xy = p.xy;\n    o.a = i.v0.xy;\n" : "    o.e.xy = p.xy;\n    o.a = 0;\n";
+    sub("    float fogamt : TEXCOORD4;\n", "",
+        "    noperspective float4 e : TEXCOORD5;\n    noperspective float2 a : TEXCOORD6;\n");
+    sub("    if (surf.w == 0 && abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;\n", drawn, "");
     sub("    if (surf.w == 0 && abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;\n", "", "    o.e.zw = p.xy;\n");
-    sub("    o.pos = cp;\n", "    o.e = float4(sp, (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy);\n", "");
-    sub("float4 main(VOut i, bool front", R"(float4 unstretch(float4 t, float4 e) {
-    float2 d = e.zw - e.xy, g = float2(ddx(e.x), ddy(e.y));
+    sub("    o.pos = cp;\n",
+        "    o.e = float4(sp, (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy);\n    o.a = ip.xy;\n", "");
+    sub("float4 main(VOut i, bool front", R"(// p less its drawn place, p held between the centres inside the edges
+// texel: the one read at drawn, rate: texels a pixel
+float held(float drawn, float p, float edge0, float edge1, bool on, float texel, float rate, float size) {
+    float lo = min(edge0, edge1), hi = max(edge0, edge1);
+    float first = ceil(lo - 1.0 / 32), last = ceil(hi - 1.0 / 32) - 1;
+    if (!on || first > last) return p - drawn;
+    // texel for pixel, half of a piece's first texel blends with its neighbour in the texture: start at its centre
+    if (abs(abs(rate) - 1) < 1.0 / 64) {
+        float t = (texel + (lo - drawn) * rate) * sign(rate);
+        first = max(first, lo + ceil(t - 17.0 / 32) + 0.5 - t);
+        // a piece one texel longer than its texture wraps to the far side there
+        float over = texel + (hi - drawn) * rate - size;
+        if (rate > 0 && over > 1.0 / 32 && over < 33.0 / 32) last = min(last, hi - over - 0.5);
+    }
+    return max(min(p, last), first) - drawn;
+}
+// quadb's edges in pixels as drawn, from how the position input changes across them; an axis the input turns on is left
+float2 quadshift(float4 e, float2 a, float w, float2 uv, float2 size) {
+    float2 g = float2(ddx(e.x), ddy(e.y)), along = float2(ddx(a.x), ddy(a.y)), across = float2(ddy(a.x), ddx(a.y));
+    float2 edge0 = e.xy + (quadb.xy - a) * g / along, edge1 = e.xy + (quadb.zw - a) * g / along;
+    bool x = quadb.z > quadb.x && abs(across.x) < 0.01 * abs(along.x);
+    bool y = quadb.w > quadb.y && abs(across.y) < 0.01 * abs(along.y);
+    // w changes across a surface seen at an angle, such as a sky face: with a corner behind the camera e is meaningless
+    bool facing = fwidth(w) <= 1e-5 * w;
+    float2 rate = float2(ddx(uv.x), ddy(uv.y)) / g;
+    return facing ? float2(held(e.x, e.z, edge0.x, edge1.x, x, uv.x, rate.x, size.x),
+                           held(e.y, e.w, edge0.y, edge1.y, y, uv.y, rate.y, size.y)) : 0;
+}
+float4 unstretch(float4 t, float4 e, float2 d) {
+    float2 g = float2(ddx(e.x), ddy(e.y));
     return t + (d.x ? d.x / g.x * ddx(t) : 0) + (d.y ? d.y / g.y * ddy(t) : 0);
 }
 )", "");
-    for (int i = 0; i < 4; i++) sub(F("i.tc%d", i).c_str(), "unstretch(", ", i.e)");
+    for (int i = 0; k && i < 4; i++) {
+        const TexInfo& t = k->tex[i];
+        bool picture = t.kind == kTex2D && !t.shadow && !(t.flags & kTexTarget);
+        std::string uv = !picture ? "0" : F(t.rect ? "i.tc%d.xy" : "i.tc%d.xy * texsize[%d].xy", i, i);
+        std::string after = F(", i.e, quadshift(i.e, i.a, i.pos.w, %s, texsize[%d].xy))", uv.c_str(), i);
+        sub(F("i.tc%d", i).c_str(), "unstretch(", after.c_str());
+    }
     return s;
 }
 
 namespace {
 
 // A w buffer's reversed depth comes from the clip w alone, zparams.x * (zparams.y / w - 1), exact where z / w had
-// already rounded away; a z buffer's is 1 - z, given as w - z. zparams.z is the polygon offset in the units of each
+// already rounded away; a z buffer's is 1 - z, given as w - z. zparams.z is the polygon offset in the units of each,
+// zparams.w the share of its own depth a pixel moves toward the camera. Precise, as EQUAL passes come from other
+// programs than their base
 const char* kReversedClipHlsl = R"(float ReversedClip(float wz, float w) {
-    if (zparams.x != 0) return zparams.x * (zparams.y - (w + zparams.z));
-    return wz - zparams.z * w;
+    precise float z = zparams.x != 0 ? zparams.x * (zparams.y - (w + zparams.z)) : wz - zparams.z * w;
+    precise float nudged = z * (1 + zparams.w);
+    return nudged;
 }
 )";
 
@@ -1064,6 +1164,11 @@ std::string ReversedDepthHlsl(std::string s) {
     InsertAfter(s, "    o.pos = cp;\n",
                 "    precise float wz = dot(ip, wvp._m03_m13_m23_m33 - wvp._m02_m12_m22_m32);\n"
                 "    o.pos.z = ReversedClip(wz, cp.w);\n");
+    return s;
+}
+
+std::string UnoffsetHlsl(std::string s) {
+    InsertAfter(s, "    precise float4 p = oPos;\n", "    p.xy -= 0.53125;\n");
     return s;
 }
 
