@@ -44,16 +44,19 @@
   pixels (85 a frame, then the HUD's 36-42); a title-screen capture lacked
   its background tiles. The CRT's x87 math branches on a flag its helper
   (0x207971) returns, not carried across ret: cos, sin, sqrt, tan, log,
-  log10 mapped to host math, not yet run on Windows.
-- Next run: upstream 5634254, plus crt_pow, stream GetStatus,
+  log10 mapped to host math.
+- 14: upstream 5634254, plus crt_pow, stream GetStatus,
   SetVertexShaderConstant, GetBackBuffer, GetDepthStencilSurface, IsBusy
-  and the HRTF tables. Watch: the world, the flicker, sound effects.
+  and the HRTF tables. **Playable**: backgrounds, attract demo, missions and
+  sound effects right (owner); seven minutes, 60 fps in play, clean exit. Not known which of this and the CRT math fixed the world.
   XInputGetCapabilities (0x280984) is a false match: left at 0.
 
 ## To do, in order
 
-1. Owner: run the updated build; F3 captures (which now also list skipped
-   draws and why) at anything wrong, F4 captures sound.
-2. Whatever that shows: the mission's world, the flicker, sound effects.
-3. Symbols still 0 are networking, or not called by the game.
-4. Widescreen, as jsfrecomp does.
+1. Owner: play on through the campaign; F3 captures (which now also list
+   skipped draws and why) at anything wrong, F4 captures sound.
+2. Send our `sdk/` changes upstream; drop the bring-up log lines (change 2).
+3. Widescreen, as jsfrecomp does.
+4. Other systems: decide whether the port is worth it against jsfrecomp.
+5. Effects 2 to 5 of the DSP image are not reproduced (log); listen for it.
+   Symbols still 0 are networking, or not called by the game.
