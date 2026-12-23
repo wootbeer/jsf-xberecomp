@@ -1,6 +1,16 @@
 #include "app/app.h"
 #include "app/panel.h"
+#include "common/interpolation.h"
 #include "common/widescreen.h"
+
+namespace {
+
+void Init() {
+    widescreen::Init();
+    interpolation::Init();
+}
+
+}  // namespace
 
 // what the runtime asks of the game; strings must be set, hooks may stay null
 const app::GameInfo app::kGame = {
@@ -13,10 +23,11 @@ const app::GameInfo app::kGame = {
     .missing = L"Put the game in the assets folder: its disc image (.iso), or default.xbe with its folders beside it.",
     .images = {{"default.xbe", "JediStarfighter"}},  // each recompiled xbe and its exe, for title launches
     // game settings kept in the settings file
-    .options = {{"aspect", nullptr, &widescreen::g_aspect}, {"hud_edges", &widescreen::g_hud_edges, nullptr}},
+    .options = {{"aspect", nullptr, &widescreen::g_aspect}, {"hud_edges", &widescreen::g_hud_edges, nullptr},
+                {"interpolation", &interpolation::g_on, nullptr}},
     .load = nullptr,                      // reads more from the settings file's toml::table
     .save = nullptr,                      // writes more into it
-    .init = widescreen::Init,             // after the settings load, before the window and boot
+    .init = Init,                         // after the settings load, before the window and boot
     .loaded = nullptr,                    // image in memory, before its entry point runs
     .window = nullptr,                    // the game window is up
     .message = app::panel::Message,       // window messages first; true takes one

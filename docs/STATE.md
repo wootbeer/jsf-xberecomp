@@ -26,6 +26,9 @@
      target is 2 bytes a texel in guest memory (was 4).
   7. `runtime/gpu/render_hooks.h`, `runtime/xdk/d3d8.cpp`: a render hook,
      TitleCall, is told what range of vertices a draw takes.
+  8. `runtime/gpu/render_thread.cpp`, `render_hooks.h`: ReplayRate and the
+     hooks after it: the last whole frame's commands are kept, and drawn
+     again for pictures between frames. `app/main.cpp`: RefreshRate is public.
 
 ## Widescreen (jsfrecomp's design; not yet run on Windows)
 
@@ -40,6 +43,20 @@
   redid that frame; here its draws are already with the renderer.
 - Known, as in jsfrecomp: the sun's glow goes out near the wide screen's
   sides, as the game takes it for off its 4:3 screen.
+
+## Frame interpolation (not yet run on Windows)
+
+- F10: FRAME INTERPOLATION, off by default. On a display over 75 Hz the
+  game stays at 60 and its last frame is drawn again at the display's rate
+  (change 8), into targets of its own, with matrices blended from the frame
+  before's by `src/common/interpolation.cpp`. Up to a frame later on screen.
+- Blended per matrix (object), not per draw: fixed function's, or c150-c153,
+  the position rows of all 12 vertex programs. An object with no clear
+  partner, or that jumped, follows the camera only. Not blended: the shadow
+  map, pretransformed 2D, vertices the game moves itself (particles).
+- Checked on Linux with simulated scenes and a dummy renderer: placing,
+  pacing at 120 to 240, and that the game keeps 60 when replays are too slow
+  (they get only the render thread's free time). F3 captures turn it off.
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -72,7 +89,7 @@
 1. Owner: play on through the campaign; F3 captures (which now also list
    skipped draws and why) at anything wrong, F4 captures sound.
 2. Send our `sdk/` changes upstream; drop the bring-up log lines (change 2).
-3. Owner: try widescreen (above).
+3. Owner: try widescreen, then frame interpolation, each alone (above).
 4. Other systems: decide whether the port is worth it against jsfrecomp.
 5. Effects 2 to 5 of the DSP image are not reproduced (log); listen for it.
    Symbols still 0 are networking, or not called by the game.

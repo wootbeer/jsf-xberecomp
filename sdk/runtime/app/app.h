@@ -54,6 +54,7 @@ struct Mode {
 Mode Desktop();
 Mode Output();
 Mode CachedOutput();  // Output, cheap enough to ask every frame
+uint32_t RefreshRate();  // any thread: of the game window's monitor, 0 when unreadable
 struct Monitor {
     std::string device;  // \\.\DISPLAY1
     int number;          // Windows' own number for it

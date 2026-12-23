@@ -28,6 +28,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/capture.h"
+#include "gpu/render_hooks.h"
 #include "gpu/simple_dirty.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -46,7 +47,7 @@ constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
 enum class Op : uint8_t {
-    State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Command
+    State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Command, Quiet
 };
 
 struct Cmd {
@@ -232,8 +233,11 @@ public:
         g_perf_capture_ns += Ns(t);
         // the title records one frame while the one before it draws, on the GPU too: a GPU bound frame rate then paces
         // the game like a frame rate cap, and the frame times the game measures match the frames shown
+        title_waits_ = true;
         Wait(last_present_, WaitFor::Frame, nullptr);
-        if (presents_) inner_->WaitGpuFrame(presents_ - 1);
+        uint64_t shown = presents_ ? shown_[(presents_ - 1) % shown_.size()].load() : 0;
+        if (shown) inner_->WaitGpuFrame(shown - 1);
+        title_waits_ = false;
         presents_++;
         last_present_ = id;
         if (!live_) return;
@@ -247,7 +251,7 @@ public:
     void Sync(uint32_t data, uint32_t) override { ReadBack(data, false); }
 
     bool ReadPicture(uint32_t data, kernel::HostPicture& out) override {
-        Wait(Submit(), WaitFor::Flush, nullptr);  // inner_ is this thread's while the render thread is idle
+        Quiet();  // inner_ is this thread's while the render thread is idle
         return inner_->ReadPicture(data, out);
     }
 
@@ -319,7 +323,7 @@ private:
     void SwapRenderer() {
         app::Renderer want = Renderer(app::Get().renderer);
         app::Renderer was = renderer_;
-        Wait(Submit(), WaitFor::Flush, nullptr);
+        Quiet();
         LOGR("Renderer: %s to %s", app::RendererName(was), app::RendererName(want));
         inner_.reset();
         inner_ = CreateRenderer(want);
@@ -359,7 +363,7 @@ private:
     void Recover() {
         app::Renderer lost = renderer_;
         LOGE("Renderer: %s lost the GPU", app::RendererName(lost));
-        Wait(Submit(), WaitFor::Flush, nullptr);
+        Quiet();
         if (!StartOther(lost)) {
             inner_.reset();
             inner_ = CreateRenderer(lost);
@@ -370,9 +374,17 @@ private:
 
     // the new renderer starts without the old one's targets: nothing it holds is newer than guest memory
     void Restarted() {
+        inner_presents_ = 0;
+        for (auto& n : shown_) n = 0;
         if (!ramp_.empty()) inner_->SetGamma(ramp_.data());
         written_.clear();
         read_.clear();
+    }
+
+    // waits until the render thread has done everything and shows nothing more on its own before the next present
+    void Quiet() {
+        cur_->cmds.push_back(Cmd{Op::Quiet});
+        Wait(Submit(), WaitFor::Flush, nullptr);
     }
 
     Batch* NewBatch() {
@@ -554,25 +566,49 @@ private:
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
         for (;;) {
-            Batch* b;
+            Batch* b = nullptr;
             {
                 std::unique_lock lock(m_);
-                cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-                if (queue_.empty()) break;
-                b = queue_.front();
-                queue_.pop_front();
+                auto ready = [&] { return stop_ || !queue_.empty(); };
+                if (playing_) cv_.wait_until(lock, slot_ - replay_cost_ - kWakeEarly, ready);
+                else cv_.wait(lock, ready);
+                if (!queue_.empty()) {
+                    b = queue_.front();
+                    queue_.pop_front();
+                } else if (stop_) {
+                    break;
+                }
             }
-            for (const Cmd& c : b->cmds) Execute(*b, c);
+            if (!b) {
+                if (Due()) Play();
+                else std::this_thread::yield();
+                continue;
+            }
+            bool kept = keep_;
+            if (kept) tape_.batches.push_back(b);
+            auto began = Clock::now();
+            other_ = {};
+            for (const Cmd& c : b->cmds) {
+                if (Due()) Play();
+                Execute(*b, c);
+            }
+            work_ += Clock::now() - began - other_;
             uint64_t id = b->id;
-            b->cmds.clear();
-            b->bytes.clear();
-            b->vs.clear();
-            b->ps.clear();
+            if (!kept) retired_.push_back(b);
+            // nothing presented for a long while
+            if (keep_ && tape_.batches.size() > kTapeBatches) StopKeeping();
+            for (Batch* old : retired_) {
+                old->cmds.clear();
+                old->bytes.clear();
+                old->vs.clear();
+                old->ps.clear();
+            }
             {
                 std::lock_guard lock(m_);
-                free_.push_back(b);
+                free_.insert(free_.end(), retired_.begin(), retired_.end());
                 done_.store(id);
             }
+            retired_.clear();
             done_cv_.notify_all();
         }
         std::lock_guard lock(m_);
@@ -580,29 +616,161 @@ private:
         done_cv_.notify_all();
     }
 
+    // Pictures between the title's frames (RenderHooks::ReplayRate)
+
+    // the frame's batches stay with the tape. They are done for the title all the same: the hooks keep the vertices
+    struct Tape {
+        State start;  // the state its first command found
+        std::vector<Batch*> batches;
+        Surface front;
+    };
+
+    void Retire(Tape& t) {
+        retired_.insert(retired_.end(), t.batches.begin(), t.batches.end());
+        t.batches.clear();
+    }
+
+    void StopKeeping() {
+        keep_ = playing_ = false;
+        Retire(tape_);
+        Retire(played_);
+    }
+
+    void PresentInner(const Surface& front) {
+        inner_->Present(front);
+        inner_presents_++;
+    }
+
+    // the title's present
+    void PresentFrame(const Cmd& c) {
+        auto began = Clock::now();
+        title_cost_ += (std::min<Clock::duration>(work_, kLongestFrame) - title_cost_) / 8;
+        work_ = {};
+        // F3 saves whole frames as the title made them
+        if (c.a) capturing_ = 3;
+        else if (capturing_) capturing_--;
+        float rate = g_render_hooks ? g_render_hooks->ReplayRate() : 0;
+        if (capturing_ || g_capture) rate = 0;
+        bool kept = keep_ && rate > 0;
+        if (kept) {
+            if (playing_ && !played_shown_) PresentInner(played_.front);
+            played_shown_ = false;
+            Retire(played_);
+            std::swap(tape_, played_);
+            played_.front = c.s1;
+            replays_ = g_render_hooks->FrameKept(c.s1);
+            Schedule(rate);
+        } else {
+            StopKeeping();
+            if (c.a) g_capture = true;
+            PresentInner(c.s1);
+            if (c.a) g_capture = false;  // a renderer already capturing leaves it
+            frame_start_ = Clock::now();
+        }
+        shown_[presents_done_++ % shown_.size()] = inner_presents_;
+        other_ += Clock::now() - began;
+        if (rate <= 0) return;
+        keep_ = true;
+        tape_.start = state_;
+        draws_ = 0;
+    }
+
+    // when the frame just kept plays: from about now on, for as long as the title's frames are apart. Both follow the
+    // title's presents slowly, so their jitter does not show
+    void Schedule(float rate) {
+        auto now = Clock::now();
+        std::chrono::duration<double> apart = now - last_kept_;
+        last_kept_ = now;
+        if (apart > kShortestFrame && apart < kLongestFrame) period_ += (apart - period_) * 0.1;
+        auto ideal = frame_start_ + std::chrono::duration_cast<Clock::duration>(period_);
+        std::chrono::duration<double> late = now + kCushion - ideal;
+        if (std::abs(late.count()) > period_.count() / 2) ideal = now;
+        else ideal += std::chrono::duration_cast<Clock::duration>(late * 0.1);
+        frame_start_ = ideal;
+        step_ = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / rate));
+        if (slot_ < now - step_) slot_ = now;
+        playing_ = true;
+        // replays get what the title's own drawing leaves of a frame's time
+        budget_ = std::chrono::duration_cast<Clock::duration>(period_) - title_cost_ - kSpare;
+        if (budget_ < replay_cost_) {
+            replays_ = false;
+            replay_cost_ -= replay_cost_ / 64;  // to be tried again
+        }
+    }
+
+    // the title's own frames come first: nothing between them while it waits for one
+    bool Due() const { return playing_ && !title_waits_ && Clock::now() >= slot_ - replay_cost_; }
+
+    // shows the picture for the display's next time
+    void Play() {
+        double t = std::chrono::duration<double>(slot_ - frame_start_) / period_;
+        auto began = Clock::now();
+        if (!replays_ || t > 0.98) {
+            // the title's own picture, up until its next frame
+            PresentInner(played_.front);
+            playing_ = false;
+            played_shown_ = true;
+        } else if (budget_ >= replay_cost_) {
+            g_render_hooks->BeginReplay(float(std::max(t, 0.0)));
+            Replay();
+            auto cost = Clock::now() - began;
+            budget_ -= cost;
+            replay_cost_ += (std::min<Clock::duration>(cost, kLongestFrame) - replay_cost_) / 8;
+            while (Clock::now() < slot_) std::this_thread::yield();
+            PresentInner(played_.front);
+            g_render_hooks->EndReplay();
+            played_shown_ = true;
+        }
+        // times that have gone by are left out, and the title's own drawing gets as long as a replay took
+        slot_ += step_;
+        auto earliest = Clock::now() + 2 * replay_cost_;
+        if (slot_ < earliest) slot_ += step_ * ((earliest - slot_) / step_ + 1);
+        other_ += Clock::now() - began;
+    }
+
+    // the kept frame's draws and clears. What moves data to and from the title's memory was done the first time
+    void Replay() {
+        replay_state_ = played_.start;
+        uint32_t draw = 0;
+        for (const Batch* b : played_.batches) {
+            for (const Cmd& c : b->cmds) {
+                const uint8_t* data = b->bytes.data() + c.data;
+                if (c.op == Op::State) {
+                    ApplyState(replay_state_, *b, c);
+                    replay_state_.simple[kMCountEnable >> 2] = 0;  // the visibility test under way is the title's
+                } else if (c.op == Op::Draw) {
+                    g_render_hooks->NumberDraw(draw++);
+                    inner_->Draw(replay_state_, c.a, c.b, c.c, c.d ? data : nullptr);
+                } else if (c.op == Op::Clear) {
+                    inner_->Clear(replay_state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d);
+                }
+            }
+        }
+    }
+
+    static void ApplyState(State& state, const Batch& b, const Cmd& c) {
+        const uint8_t* data = b.bytes.data() + c.data;
+        uint8_t* s = reinterpret_cast<uint8_t*>(&state);
+        for (const uint8_t* p = data; p < data + c.size;) {
+            uint32_t head[2];
+            std::memcpy(head, p, 8);
+            std::memcpy(s + head[0], p + 8, head[1]);
+            p += 8 + head[1];
+        }
+        if (c.vs >= 0) state.vs = b.vs[size_t(c.vs)];
+        if (c.ps >= 0) state.ps = b.ps[size_t(c.ps)];
+    }
+
     void Execute(const Batch& b, const Cmd& c) {
         const uint8_t* data = b.bytes.data() + c.data;
+        if (c.op == Op::Draw && keep_) g_render_hooks->NumberDraw(draws_++);
         switch (c.op) {
-            case Op::State: {
-                uint8_t* s = reinterpret_cast<uint8_t*>(&state_);
-                for (const uint8_t* p = data; p < data + c.size;) {
-                    uint32_t head[2];
-                    std::memcpy(head, p, 8);
-                    std::memcpy(s + head[0], p + 8, head[1]);
-                    p += 8 + head[1];
-                }
-                if (c.vs >= 0) state_.vs = b.vs[size_t(c.vs)];
-                if (c.ps >= 0) state_.ps = b.ps[size_t(c.ps)];
-                break;
-            }
+            case Op::State: ApplyState(state_, b, c); break;
             case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
-            case Op::Present:
-                if (c.a) g_capture = true;
-                inner_->Present(c.s1);
-                if (c.a) g_capture = false;  // a renderer already capturing leaves it
-                break;
+            case Op::Present: PresentFrame(c); break;
+            case Op::Quiet: StopKeeping(); break;
             case Op::Sync: inner_->Sync(c.a, 0); break;
             case Op::RecordLate: inner_->RecordLate(c.a); break;
             case Op::Flush: inner_->Flush(); break;
@@ -646,8 +814,30 @@ private:
     uint64_t next_id_ = 0, last_present_ = 0;
     uint64_t presents_ = 0;
 
+    // inner_'s presents once each of the title's last ones was done, 0 for none
+    std::array<std::atomic<uint64_t>, 4> shown_{};
+    std::atomic<bool> title_waits_{false};  // in Present, for the frame before to be done
+
     // the render thread
     State state_;
+    uint64_t presents_done_ = 0, inner_presents_ = 0;
+    static constexpr std::chrono::milliseconds kShortestFrame{8}, kLongestFrame{100}, kCushion{2}, kWakeEarly{2},
+        kSpare{2};
+    static constexpr size_t kTapeBatches = 4096;
+    bool keep_ = false;     // the frame under way goes to tape_
+    bool playing_ = false;  // played_ has pictures left to show
+    bool replays_ = false;  // and the hooks can make them
+    bool played_shown_ = false;  // one of them has been
+    int capturing_ = 0;     // presents left that show the title's own frames
+    Tape tape_, played_;
+    std::vector<Batch*> retired_;  // to be freed once no command of theirs runs
+    State replay_state_;
+    uint32_t draws_ = 0;
+    Clock::time_point last_kept_, frame_start_, slot_;  // slot_: the display's next time
+    std::chrono::duration<double> period_{1.0 / 60};
+    Clock::duration step_{}, replay_cost_{};
+    Clock::duration work_{}, other_{};  // this frame's drawing, and what this batch did besides
+    Clock::duration title_cost_{}, budget_{};
 
     std::mutex m_;
     std::condition_variable cv_, done_cv_;

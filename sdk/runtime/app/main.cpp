@@ -226,13 +226,10 @@ std::recursive_mutex& UiLock() {
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
-namespace {
-
-// the game window's monitor's refresh rate, read again each second (a mode change, a move to another monitor); 0
-// when unreadable
+// read again each second (a mode change, a move to another monitor)
 uint32_t RefreshRate() {
-    static uint32_t rate = 0;
-    static ULONGLONG next = 0;
+    static thread_local uint32_t rate = 0;
+    static thread_local ULONGLONG next = 0;
     if (ULONGLONG now = GetTickCount64(); now >= next) {
         next = now + 1000;
         MONITORINFOEXW mi{};
@@ -246,8 +243,6 @@ uint32_t RefreshRate() {
     }
     return rate;
 }
-
-}  // namespace
 
 void Pace() {
     using clock = std::chrono::steady_clock;

@@ -151,6 +151,20 @@ public:
     // at present, the picture to show in place of the target; null shows the target
     virtual Picture* Frame(RenderContext&, TargetBase&) { return nullptr; }
 
+    // Pictures between the title's frames. While ReplayRate gives a rate, each frame's commands are kept once they have
+    // run, and that many times a second the last whole frame is drawn again and shown, its draws changed by the hooks.
+    // The frame after it may be half drawn then: TargetKey and Sample must give the replay targets of its own
+
+    // at each of the title's presents, before anything of its frame is shown: pictures a second, 0 shows the title's own
+    virtual float ReplayRate() { return 0; }
+    // in kept frames and in replays: the draw that follows is number n of its frame
+    virtual void NumberDraw(uint32_t /*n*/) {}
+    // a frame has been kept, front its picture; false shows it as it is
+    virtual bool FrameKept(const Surface& /*front*/) { return false; }
+    // t: the time to show, 0 at the frame before the kept one, 1 at the kept one. Up to EndReplay every call is for it
+    virtual void BeginReplay(float /*t*/) {}
+    virtual void EndReplay() {}
+
     // on the title's thread, as it calls Direct3D
 
     // before every TitleDraw, what the call draws: count vertices from start on, or count 16 bit indices, which add to

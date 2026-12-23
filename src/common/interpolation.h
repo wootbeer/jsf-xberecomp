@@ -1,0 +1,122 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "gpu/shaders.h"
+#include "gpu/state.h"
+#include "gpu/vertex.h"
+
+// Frame interpolation: pictures between the game's own, for displays faster than its 60 frames a second. The game runs
+// as it does without. gpu::RenderHooks (ReplayRate) has the last whole frame drawn again for each picture; here its 3D
+// and HUD draws are put between where they were a frame before and where they are. The screen is up to a frame later.
+namespace interpolation {
+
+extern bool g_on;  // setting
+
+void Init();  // the F10 row
+
+// all of it on the render thread
+class Interpolator {
+public:
+    float Rate();  // RenderHooks::ReplayRate
+    void NumberDraw(uint32_t n);
+    // Kept frames: remembers the draw. Replays: gives it its vertices back, false when it had none
+    bool Geometry(const gpu::State& s, gpu::Assembled& a);
+    void Constants(float (*vsc)[4], gpu::DrawConstants& c);
+    void EndDraw() { draw_ = -1; }
+    bool FrameKept();
+    void BeginReplay(float t);
+    void EndReplay() { replaying_ = false; }
+    bool Replaying() const { return replaying_; }
+    // a replay draws into targets of its own, and samples those it has drawn
+    void TargetKey(const gpu::Surface& s, bool depth, uint64_t& key);
+    void Sample(uint32_t data, bool depth, uint64_t& key) const;
+
+private:
+    using Rows = std::array<float, 16>;     // clip = rows * (x, y, z, 1), as both kinds of vertex shader have them
+    using Matrix = std::array<double, 16>;  // the same way round
+
+    // a view and a projection. Fixed function ones have the viewport in them
+    struct Camera {
+        Matrix m, inverse;
+        std::array<float, 3> forward;
+        bool perspective, invertible;
+        uint32_t draws = 0;
+        int32_t before = -1;  // the same one in the frame before
+    };
+    // everything drawn with one matrix
+    struct Object {
+        Rows rows, before;
+        Matrix world;  // where has_world
+        bool program, has_world;
+        bool moved = false;  // before is not rows
+        int32_t camera;
+        std::array<double, 3> velocity{};
+    };
+    struct Draw {
+        gpu::Assembled geometry;  // no vectors; the pointers are into Frame::memory
+        bool converted = false;
+        bool program = false;
+        int32_t object = -1;
+    };
+    struct Link {
+        uint64_t key;  // what was drawn
+        uint32_t object;
+        auto operator<=>(const Link&) const = default;
+    };
+    class Memory {
+    public:
+        uint8_t* Keep(const void* p, size_t n);
+        void Clear() { chunk_ = used_ = 0; }
+
+    private:
+        static constexpr size_t kChunk = 4u << 20;
+        struct Chunk {
+            std::unique_ptr<uint8_t[]> p;
+            size_t size;
+        };
+        std::vector<Chunk> chunks_;
+        size_t chunk_ = 0, used_ = 0;
+    };
+    struct Frame {
+        uint64_t number = 0;
+        std::vector<uint32_t> first;  // by the draw's number, into draws: one may be drawn in parts
+        std::vector<Draw> draws;
+        std::vector<Object> objects;
+        std::vector<Camera> cameras;
+        std::vector<Link> links;
+        std::unordered_map<uint64_t, uint32_t> object_of, camera_of;
+        Memory memory;
+        void Clear();
+    };
+
+    static void CopyLayout(const gpu::Assembled& from, gpu::Assembled& to);
+    int32_t FindCamera(const gpu::State& s, bool program);
+    void AddObject(Draw& d, const Rows& rows);
+    bool Pair(Frame& now, const Frame& last);
+
+    Frame frames_[3];
+    Frame* now_ = &frames_[0];    // under way
+    Frame* kept_ = &frames_[1];   // the last whole one
+    Frame* last_ = &frames_[2];   // the one before it
+    uint64_t presents_ = 0;
+    bool replaying_ = false;
+    float t_ = 1;
+    int64_t draw_ = -1;
+    uint32_t next_ = 0, end_ = 0;
+    // of the draw between Geometry and Constants
+    uint64_t key_ = 0;
+    int32_t camera_ = -1;
+    Matrix world_{};
+    Rows rows_{};
+    bool blend_ = false;
+    std::unordered_set<uint64_t> drawn_;  // targets this replay drew into
+    uint32_t logged_ = 0;
+};
+
+}  // namespace interpolation

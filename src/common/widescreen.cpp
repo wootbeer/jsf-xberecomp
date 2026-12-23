@@ -20,6 +20,7 @@
 
 #include "app/app.h"
 #include "app/panel.h"
+#include "common/interpolation.h"
 #include "core/log.h"
 #include "gpu/render_hooks.h"
 #include "gpu/texture.h"
@@ -355,8 +356,33 @@ public:
     }
 
     // pretransformed vertices, whose x is the screen's
-    bool Geometry(const gpu::State&, gpu::Assembled& a) override {
-        if (!a.pretransformed || pre_scale_ == 1 || !(a.regs & 1)) return true;
+    bool Geometry(const gpu::State& s, gpu::Assembled& a) override {
+        // a draw made again comes back as it was drawn
+        if (!between_.Replaying()) Move(a);
+        return between_.Geometry(s, a);
+    }
+
+    // frame interpolation; there is one RenderHooks for all
+    float ReplayRate() override { return between_.Rate(); }
+    void NumberDraw(uint32_t n) override { between_.NumberDraw(n); }
+    void EndDraw() override { between_.EndDraw(); }
+    void Constants(float (*vsc)[4], gpu::DrawConstants& c, const gpu::TargetBase*, uint32_t) override {
+        between_.Constants(vsc, c);
+    }
+    bool FrameKept(const gpu::Surface&) override { return between_.FrameKept(); }
+    void BeginReplay(float t) override { between_.BeginReplay(t); }
+    void EndReplay() override { between_.EndReplay(); }
+    bool TargetKey(const gpu::Surface& s, bool depth, uint64_t& key) override {
+        between_.TargetKey(s, depth, key);
+        return true;
+    }
+    void Sample(uint32_t data, bool depth, int, uint64_t& key, float&, bool&) override {
+        between_.Sample(data, depth, key);
+    }
+
+private:
+    void Move(gpu::Assembled& a) {
+        if (!a.pretransformed || pre_scale_ == 1 || !(a.regs & 1)) return;
         auto move = [&](uint8_t* x) {
             float f;
             std::memcpy(&f, x, 4);
@@ -366,18 +392,16 @@ public:
         if (!a.vertices.empty()) {  // four floats a register, the position's first
             size_t size = a.vertices.size() / a.vertex_count;
             for (size_t v = 0; v < a.vertex_count; v++) move(reinterpret_cast<uint8_t*>(&a.vertices[v * size]));
-            return true;
+            return;
         }
         const gpu::VertexElement& e = a.elements[0];
         gpu::VertexBuffer& vb = a.buffers[e.buffer];
-        if (!vb.src || !vb.stride) return true;
+        if (!vb.src || !vb.stride) return;
         moved_.assign(vb.src, vb.src + vb.bytes);
         for (size_t at = e.offset; at + 4 <= moved_.size(); at += vb.stride) move(&moved_[at]);
         vb.src = moved_.data();
-        return true;
     }
 
-private:
     enum class Kind { Play, Over, Static };
     static constexpr uint32_t kColumns = 32, kLines = 24;
 
@@ -674,6 +698,7 @@ private:
     // render thread
     float pre_scale_ = 1, pre_add_ = 0;
     std::vector<uint8_t> moved_;
+    interpolation::Interpolator between_;
 };
 Hooks* g_hooks = nullptr;
 
