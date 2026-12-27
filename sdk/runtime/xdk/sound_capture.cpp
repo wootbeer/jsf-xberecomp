@@ -119,7 +119,7 @@ void WriteWav(const std::filesystem::path& file, uint32_t channels, uint32_t rat
 
 bool WavFile::Open(const std::filesystem::path& file, bool surround) {
     out_ = _wfopen(file.c_str(), L"wb");
-    channels_ = surround ? audio::kChannels : 2;
+    channels_ = surround ? audio::kConsoleChannels : 2;
     frames_ = 0;
     if (out_) WriteHeader();
     return out_ != nullptr;
@@ -146,15 +146,17 @@ void WavFile::WriteHeader() {
     constexpr uint32_t kSurroundSpeakers = 0x3F;
     WavHead h = HeadOf(channels_, audio::kRate, 32, frames_ * channels_ * uint32_t(sizeof(float)));
     if (channels_ == 2) h.speakers = kStereoSpeakers;
-    if (channels_ == audio::kChannels) h.speakers = kSurroundSpeakers;
+    if (channels_ == audio::kConsoleChannels) h.speakers = kSurroundSpeakers;
     std::fwrite(&h, sizeof(h), 1, out_);
 }
 
 void WavFile::Add(const float* mix, uint32_t frames) {
     if (!out_) return;
     frames_ += frames;
-    if (channels_ == audio::kChannels) {
-        std::fwrite(mix, sizeof(float) * channels_, frames, out_);
+    if (channels_ == audio::kConsoleChannels) {
+        for (uint32_t i = 0; i < frames; i++) {
+            std::fwrite(mix + size_t(i) * audio::kChannels, sizeof(float), channels_, out_);
+        }
         return;
     }
     for (uint32_t i = 0; i < frames; i++) {

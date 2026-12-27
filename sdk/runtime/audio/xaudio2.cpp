@@ -30,10 +30,12 @@ constexpr DWORD kBack = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
 constexpr DWORD kSide = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
 // the speaker of each source channel, in the bins' order
 constexpr DWORD kSourceSpeaker[kChannels] = {SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, SPEAKER_FRONT_CENTER,
-                                             SPEAKER_LOW_FREQUENCY, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT};
+                                             SPEAKER_LOW_FREQUENCY, SPEAKER_BACK_LEFT, SPEAKER_BACK_RIGHT,
+                                             SPEAKER_SIDE_LEFT, SPEAKER_SIDE_RIGHT};
 constexpr uint32_t kSub = 3;  // its source channel
 
 std::atomic<bool> g_surround{false};
+std::atomic<bool> g_sides{false};
 std::atomic<bool> g_mono{false};
 std::atomic<uint32_t> g_mode{kOutputAuto};
 std::atomic<bool> g_mode_changed{false};
@@ -68,9 +70,11 @@ bool HasSurround(DWORD mask) {
     return (mask & kFront) == kFront && (back || side);
 }
 
+bool HasBackAndSides(DWORD mask) { return HasSurround(mask) && (mask & (kBack | kSide)) == (kBack | kSide); }
+
 bool WantSurround(uint32_t mode, DWORD mask) {
-    if (mode == kOutputAuto) return HasSurround(mask);
-    return mode == kOutputSurround;
+    if (mode == kOutputAuto || mode == kOutputSpatial) return HasSurround(mask);
+    return mode == kOutputSurround || mode == kOutputSurround71;
 }
 
 WAVEFORMATEXTENSIBLE MixFormat() {
@@ -85,7 +89,7 @@ WAVEFORMATEXTENSIBLE MixFormat() {
     wf.Format.nAvgBytesPerSec = kRate * kChannels * sizeof(float);
     wf.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
     wf.Samples.wValidBitsPerSample = 32;
-    wf.dwChannelMask = kFront | kBack;
+    wf.dwChannelMask = kFront | kBack | kSide;
     wf.SubFormat = kFloat;
     return wf;
 }
@@ -99,11 +103,12 @@ int OutputOf(DWORD mask, DWORD speaker) {
     return index;
 }
 
-// every source channel on its own speaker. A 5.1 signal's back pair is the side pair of a 7.1 layout
+// every source channel on its own speaker. A 5.1 signal's back pair is the side pair of a 7.1 layout, but for a mix
+// with a side pair of its own
 std::vector<float> SurroundMatrix(DWORD mask, uint32_t outputs) {
     std::vector<float> m(outputs * kChannels, 0.0f);
-    bool side = (mask & kSide) == kSide;
-    for (uint32_t s = 0; s < kChannels; s++) {
+    bool side = (mask & kSide) == kSide && !g_sides;
+    for (uint32_t s = 0; s < (g_sides ? kChannels : kConsoleChannels); s++) {
         DWORD speaker = kSourceSpeaker[s];
         if (side && speaker == SPEAKER_BACK_LEFT) speaker = SPEAKER_SIDE_LEFT;
         if (side && speaker == SPEAKER_BACK_RIGHT) speaker = SPEAKER_SIDE_RIGHT;
@@ -140,7 +145,7 @@ DWORD MasterMask(IXAudio2MasteringVoice* master, uint32_t outputs) {
 
 const char* OutputName() {
     if (g_mono) return "mono";
-    return g_surround ? "5.1" : "stereo";
+    return g_sides ? "7.1" : g_surround ? "5.1" : "stereo";
 }
 
 void ApplyMatrix(Output& out) {
@@ -148,6 +153,7 @@ void ApplyMatrix(Output& out) {
     DWORD mask = MasterMask(out.master, outputs);
     uint32_t mode = g_mode;
     g_surround = WantSurround(mode, mask);
+    g_sides = g_surround && mode != kOutputSurround && HasBackAndSides(mask);
     g_mono = mode == kOutputMono;
     // a 5.1 mix on a device without 5.1 speakers is mixed down as well
     out.downmix = !g_surround || !HasSurround(mask);
@@ -237,7 +243,10 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
     bool full = false;  // the device grabs the first buffers in one go, that isn't running dry
     for (;;) {
         if (g_device.lost) return;
-        if (g_mode_changed.exchange(false)) ApplyMatrix(out);
+        if (g_mode_changed.exchange(false)) {
+            if (g_mode == kOutputSpatial) return;
+            ApplyMatrix(out);
+        }
         if (g_paused != stopped) {
             stopped = !stopped;
             if (stopped) out.voice->Stop();
@@ -284,6 +293,8 @@ void Pump(Output& out, const std::function<void(float*, uint32_t)>& render) {
 
 bool IsSurround() { return g_surround; }
 
+bool HasSides() { return g_sides; }
+
 bool IsMono() { return g_mono; }
 
 void SetOutputMode(uint32_t mode) {
@@ -298,17 +309,36 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
     std::thread([render, opened = std::move(opened)]() mutable {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        bool told = false;  // the title waits to hear which speakers there are
+        auto tell = [&] {
+            if (!told) opened.set_value();
+            told = true;
+        };
+        auto spatial = [&] {
+            if (g_mode != kOutputSpatial) return;
+            g_mode_changed = false;
+            auto on = [&] {
+                g_surround = g_sides = true;
+                g_mono = false;
+                LOGR("audio: Windows spatial sound, 7.1");
+                tell();
+            };
+            if (!PlaySpatial(render, [] { return g_mode == kOutputSpatial; }, [] { return g_paused.load(); }, on))
+                LOGR("audio: Windows spatial sound is off, playing as automatic");
+        };
+        spatial();
         std::optional<Output> out = Open();
-        opened.set_value();
+        tell();
         if (!out) LOGE("audio: XAudio2 unavailable, no sound");
         for (;;) {
             if (out) {
                 Pump(*out, render);
                 Close(*out);
-                LOGR("audio: output device lost, reopening");
+                LOGR("audio: the output ended, reopening");
             } else {
                 RenderUnheard(render);
             }
+            spatial();
             out = Open();
         }
     }).detach();

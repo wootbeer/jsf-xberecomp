@@ -53,8 +53,11 @@ struct Assembled {
     std::array<std::vector<uint8_t>, 16> gathered;  // raw vertices copied in draw order when the indices are sparse
 };
 
-// D3DFVF: an FVF handle with position XYZRHW
-inline bool Pretransformed(const State& s) { return !(s.vs_handle & 1) && (s.vs_handle & 0xE) == 0x4; }
+// D3DFVF: an FVF handle with position XYZRHW, or immediate mode vertices sent under one
+inline bool Pretransformed(const State& s) {
+    if (s.vs_handle & 1) return s.vs && s.vs->pretransformed;
+    return (s.vs_handle & 0xE) == 0x4;
+}
 
 // the FVF bits translated to the register layout the XDK's declarations use
 void FvfInputs(uint32_t fvf, VertexShader& out);

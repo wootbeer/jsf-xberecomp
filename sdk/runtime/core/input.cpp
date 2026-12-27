@@ -39,6 +39,13 @@ void RemovePad(SDL_JoystickID id) {
         g_pads[i] = nullptr;
         LOGI("input: controller %d unplugged", i + 1);
     }
+    // one there was no port for
+    int count = 0;
+    if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
+        for (int i = 0; i < count; i++)
+            if (ids[i] != id) AddPad(ids[i]);
+        SDL_free(ids);
+    }
 }
 
 // the settings say which slot is on a port
@@ -88,7 +95,7 @@ void Init() {
     }
 }
 
-Pad Poll(int port) {
+Pad Read(int port) {
     Pad p;
     {
         std::lock_guard lock(g_lock);
@@ -117,7 +124,13 @@ Pad Poll(int port) {
             p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
         }
     }
-    t_polled = p.buttons;
+    t_polled |= p.buttons;
+    return p;
+}
+
+Pad Poll(int port) {
+    t_polled = 0;
+    Pad p = Read(port);
     // the keyboard and mouse stand in for a controller on their port, so the title never sees it unplugged
     if (app::kGame.keyboard && port == app::KeyboardPort()) p.connected = true;
     if (app::kGame.pad) app::kGame.pad(port, p);

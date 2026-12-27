@@ -19,10 +19,18 @@ void SetRoomPace(float seconds);
 
 constexpr uint32_t kMixBins = 32;  // DSMIXBIN 0 to 31, the speakers first in audio::kChannels' order
 
-// changes the mix on the output thread, before the speakers' bins go out: frames of kMixBins interleaved at 48 kHz
+// headphones: how much larger the head is than the one the library's HRTF was measured on, 1 the same
+void SetHeadSize(float size);
+
+// changes the mix on the output thread, before the speakers' bins go out (the first audio::kChannels): frames of kMixBins interleaved at 48 kHz
 using MixHook = void (*)(float* bins, uint32_t frames);
 // from GameInfo::init. effects: the hook plays the crosstalk bins and the effect sends itself, in place of the title's
 // effects image
 void SetMixHook(MixHook hook, bool effects = false);
+
+// how loud a buffer plays, 0 to 1, asked each block on the output thread: creator is the guest address its creation
+// returned to. From GameInfo::init
+using LevelHook = float (*)(uint32_t creator);
+void SetLevelHook(LevelHook hook);
 
 }  // namespace dsound

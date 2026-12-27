@@ -44,9 +44,10 @@ struct Settings {
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
-    bool async_shaders = true;         // draws wait for new shaders off the render thread, settings file only
+    bool async_shaders = true;         // draws wait for new shaders off the render thread
+    bool hold_frames = true;           // a frame missing such draws is not shown, for a moment at most
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
-    uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
+    uint32_t audio_output = 0;         // audio::kOutputAuto and the others
     Port players[kPorts] = {{true, 0}, {false, 1}, {false, 2}, {false, 3}};  // guest ports 0 to 3
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
 };
@@ -54,7 +55,7 @@ struct Settings {
 Settings& Get();
 void Load();
 void Save();
-bool GameKeepsPlayers();  // GameInfo::save writes player1 itself: the runtime then leaves the ports alone
+inline bool GameKeepsPlayers() { return kGame.own_players; }
 int KeyboardPort();       // the port the settings give the keyboard and mouse, -1 for none
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
@@ -65,6 +66,7 @@ struct Mode {
 Mode Desktop();
 Mode Output();
 Mode CachedOutput();  // Output, cheap enough to ask every frame
+Mode Shown();         // as well: a window's own size, however it was dragged, else CachedOutput
 uint32_t RefreshRate();  // any thread: of the game window's monitor, 0 when unreadable
 struct Monitor {
     std::string device;  // \\.\DISPLAY1

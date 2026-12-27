@@ -31,6 +31,7 @@
 #include "gpu/capture.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shader_builds.h"
+#include "gpu/shader_list.h"
 #include "gpu/spirv.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
@@ -590,6 +591,7 @@ public:
     Picture* ReadStencil(TargetBase& t) override;
     bool Redraw(const std::string& pixel_hlsl, Picture& out) override;
     bool ReadTexel(Picture& p, uint32_t x, uint32_t y, void* texel) override;
+    bool ReadPixels(Picture& p, std::vector<uint8_t>& out) override;
     bool RunPass(const PassInfo& p, Picture& out) override;
     bool RunPass(const PassInfo& p, TargetBase& out) override;
     void Capture(TargetBase& t, const char* tag, float mul) override;
@@ -724,6 +726,8 @@ private:
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     VkPipeline EnsurePipeline(const PsoKey& k, bool wait);
     void PostPipeline(const PsoKey& k, uint64_t hash);
+    void BuildKeptPipelines();
+    void BuildPipeline(const PsoKey& k, uint64_t hash);
     void TakeBuiltPipelines();
     VkPipeline CreatePipeline(const PsoKey& k);
     VkShaderModule EnsurePointShader(bool sprite);
@@ -880,6 +884,7 @@ private:
     // async shaders: a draw whose pipeline is on the build threads is skipped until it is back
     std::unordered_set<uint64_t> building_;
     std::mutex built_lock_;
+    std::unordered_set<uint64_t> begun_;  // built or being built, under built_lock_
     std::vector<std::pair<uint64_t, VkPipeline>> built_;  // under built_lock_
     std::atomic<bool> built_ready_{false};
     bool unfinished_ = false;  // this frame skipped a draw
@@ -915,6 +920,7 @@ private:
         Image down;
         uint32_t gw = 0;
         uint32_t gh = 0;
+        TextureDesc guest;
         uint32_t next = 0;
     };
     std::unordered_map<uint32_t, Late> late_;
@@ -976,6 +982,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     memory_.Init(physical_, device_);
     if (!CreateLayouts()) return false;
     OpenPipelineCache();
+    shaders_.Open(L"vulkan");
     if (!CreateFrames()) return false;
     // a minimized window gets its swap chain once it is back
     RECT rc;
@@ -1001,6 +1008,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         hooks_->Settings();
         hooks_->Reset(*this);
     }
+    BuildKeptPipelines();
     return true;
 }
 
@@ -2092,7 +2100,10 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     uint64_t key = SizedTargetKey(data, depth, gw, gh) | alt;
     UpdateTargetUsed(data);
     auto it = targets_.find(key);
-    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) return &it->second;
+    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) {
+        NoteSurface(it->second, s);
+        return &it->second;
+    }
     if (it != targets_.end()) ReleaseTarget(it);
     Target t;
     t.depth = depth;
@@ -2101,9 +2112,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     if (!CreateTargetResource(t, s)) return nullptr;
     g_perf.targets++;
     t.data = data;
-    t.bytes = depth ? DepthTargetBytes(s, gw, gh) : GuestPitch(gw) * gh;
-    t.epoch = DirtyEpoch(data);
-    t.sig = MemSig(data, t.bytes);
+    NoteSurface(t, s);
     auto& ref = targets_[key] = std::move(t);
     return &ref;
 }
@@ -2343,7 +2352,7 @@ bool VulkanBackend::DepthPass(Image& src, Image& dst) {
 
 bool VulkanBackend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
-    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
+    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(DepthOf(s), true) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h || rt->img.samples != ds->img.samples)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
@@ -2416,6 +2425,7 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     bool feedback = &t == draw_rt_;
     stages.rt[stage] = true;
     info.flags |= kTexTarget;
+    info.opaque = WithoutAlpha(d.format);
     if (!t.depth && LatchCpuWrite(t)) {
         Surface su;
         su.header = s.textures[size_t(stage)];
@@ -2724,24 +2734,53 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, bool wait) {
     uint64_t h = Hash(&k, sizeof(k));
     auto it = pipelines_.find(h);
     if (it != pipelines_.end()) return it->second;
-    if (app::Get().async_shaders && !wait && !cap_.file) {
+    if (app::Get().async_shaders && !g_draw_all && !wait && !cap_.file) {
         PostPipeline(k, h);
         return VK_NULL_HANDLE;
     }
     PerfScope perf_compile{g_perf.compile};
     g_perf.psos++;
+    shaders_.Store().AddPipeline(k);
     return pipelines_[h] = CreatePipeline(k);
 }
 
 void VulkanBackend::PostPipeline(const PsoKey& k, uint64_t hash) {
     unfinished_ = true;
     if (!building_.insert(hash).second) return;
-    PostBuild([this, k, hash] {
-        VkPipeline p = CreatePipeline(k);
+    LOGI("a draw waits for its shaders");
+    shaders_.Store().AddPipeline(k);
+    PostBuild([this, k, hash] { BuildPipeline(k, hash); });
+}
+
+// the pipelines earlier runs drew with, then those the title is known for, before it asks for them
+void VulkanBackend::BuildKeptPipelines() {
+    auto start = std::chrono::steady_clock::now();
+    std::vector<PsoKey> kept = shaders_.Store().Pipelines(msaa_);
+    std::vector<ListedDraw> listed = ListedDraws(scale_, msaa_);
+    for (const PsoKey& k : kept)
+        PostBuild([this, k] { BuildPipeline(k, Hash(&k, sizeof(k))); }, true);
+    for (ListedDraw& d : listed) {
+        PostBuild([this, d = std::move(d)] {
+            PsoKey k = d.r.key;
+            k.vs = shaders_.Register(d.VertexHlsl(), "main", "vs_6_0");
+            k.ps = shaders_.Register(d.PixelHlsl(), "main", "ps_6_0");
+            BuildPipeline(k, Hash(&k, sizeof(k)));
+        }, true);
+    }
+    LogBuilt(kept.size() + listed.size(), start);
+}
+
+// on a build thread
+void VulkanBackend::BuildPipeline(const PsoKey& k, uint64_t hash) {
+    {
+        // a draw can ask for one the start is building
         std::lock_guard lock(built_lock_);
-        built_.emplace_back(hash, p);
-        built_ready_ = true;
-    });
+        if (!begun_.insert(hash).second) return;
+    }
+    VkPipeline p = CreatePipeline(k);
+    std::lock_guard lock(built_lock_);
+    built_.emplace_back(hash, p);
+    built_ready_ = true;
 }
 
 void VulkanBackend::TakeBuiltPipelines() {
@@ -3092,6 +3131,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     k.sprite = sh.sprite;
     uint32_t stencil_ref = SimpleState(s, kMStencilRef) & 0xFF;
     if (hooks_) hooks_->Pipeline(s, k, stencil_ref);
+    RecordDraw(s, a, sh, pk, k, TargetScale());
     // a quad is a picture or a pass over the screen: left out it shows what lies under it, so it waits
     VkPipeline pipeline = EnsurePipeline(k, count <= kQuadVertices);
     if (!pipeline) return skip("shader or pipeline failed");
@@ -3275,6 +3315,16 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
         if (!t) continue;
         ClearTarget(*t, s, c, rs);
         if (t->depth) LatchDepthWrite(*t);
+    }
+    if (!ds) return;
+    // the parts of the depth surface that smaller pictures use (DepthOf) are the same memory
+    uint64_t alt = 0;
+    if (hooks_) hooks_->TargetKey(s.zs, true, alt);
+    for (auto& [key, t] : targets_) {
+        if (&t == ds || !t.depth || t.data != ds->data) continue;
+        if (key != (SizedTargetKey(t.data, true, t.gw, t.gh) | alt)) continue;
+        ClearTarget(t, s, c, rs);
+        LatchDepthWrite(t);
     }
 }
 
@@ -3633,16 +3683,15 @@ void VulkanBackend::DrawHdr10Frame(const Image* shown, Image& bb) {
 }
 
 void VulkanBackend::BlitFrame(const Image& shown) {
-    float aspect = g_shown_aspect;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
-    SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+    FrameViews views = ViewsOf(float(bb_w_), float(bb_h_));
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
     float rows[12];
-    Blit(shown.view, uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr});
+    BlitOptions o{.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr};
+    for (uint32_t i = 0; i < views.count; i++) {
+        const FrameView& v = views.at[i];
+        SetViewport(v.x, v.y, v.w, v.h);
+        Blit(shown.view, v.uv, o);
+    }
 }
 
 void VulkanBackend::RenderUi() {
@@ -3652,7 +3701,7 @@ void VulkanBackend::RenderUi() {
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), Cmd());
+    ImGui_ImplVulkan_RenderDrawData(PanelDraws(), Cmd());
 }
 
 void VulkanBackend::PresentImage(uint32_t index) {
@@ -3729,7 +3778,7 @@ void VulkanBackend::Present(const Surface& front) {
     uint32_t index = 0;
     // a frame missing draws is not shown, the last whole one stays up
     auto now = std::chrono::steady_clock::now();
-    bool hold = unfinished_ && now - shown_t_ < kHoldMax;
+    bool hold = unfinished_ && app::Get().hold_frames && now - shown_t_ < kHoldMax;
     unfinished_ = false;
     auto perf_swap = PerfClock::now();
     bool show = !hold && !minimized_ && swapchain_ && Acquire(f.acquired, index);
@@ -3836,6 +3885,11 @@ void VulkanBackend::CopyToBuffer(Image& src, const Buffer& b, uint32_t w, uint32
 }
 
 // a BGRA copy source to the CPU, rows packed; waits for the GPU
+bool VulkanBackend::ReadPixels(Picture& picture, std::vector<uint8_t>& out) {
+    Pic& p = static_cast<Pic&>(picture);
+    return p.own.image && p.fmt == kBgra && ReadBack(p.own, p.w, p.h, out);
+}
+
 bool VulkanBackend::ReadBack(Image& src, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
     Buffer rb;
     if (!CreateBuffer(uint64_t(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, rb)) return false;
@@ -3874,13 +3928,7 @@ void VulkanBackend::Sync(uint32_t data, uint32_t) {
     bool read = src && ReadBack(*src, t.gw, t.gh, px);
     Retire(down);
     if (!read) return;
-    // color targets are 32 bit linear in guest memory, the pitch rounds to 64 bytes
-    uint32_t pitch = GuestPitch(t.gw);
-    uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
-    for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
-    t.read = std::move(px);
-    t.drawn = false;
-    t.sig = MemSig(t.data, t.bytes);
+    FinishSync(t, std::move(px));
 }
 
 // A NOOVERWRITE lock: the console reads whatever the GPU has finished, so a surface locked every frame gets the newest
@@ -3907,9 +3955,7 @@ bool VulkanBackend::DeliverLate(uint32_t data) {
     if (best < 0) return false;
     if (l.value[best] > l.delivered) {
         const uint8_t* p = l.rb[best].mem.map;
-        uint32_t pitch = GuestPitch(l.gw);
-        uint8_t* dst = static_cast<uint8_t*>(kernel::HostPtr(data));
-        for (uint32_t y = 0; y < l.gh; y++) std::memcpy(dst + size_t(y) * pitch, p + size_t(y) * l.gw * 4, l.gw * 4);
+        StoreTarget(l.guest, p, l.gw * 4);
         l.delivered = l.value[best];
     }
     return true;
@@ -3948,6 +3994,7 @@ void VulkanBackend::RecordLate(uint32_t data) {
     std::lock_guard lock(late_lock_);
     Late& l = late_[data];
     if (l.gw != t.gw || l.gh != t.gh) ResetLate(l, t);
+    l.guest = t.guest;
     // a copy for a later lock, unless the GPU is a whole ring behind
     uint32_t slot = l.next;
     if (l.value[slot] > Completed()) return;

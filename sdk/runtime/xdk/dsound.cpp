@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -267,6 +268,7 @@ constexpr uint32_t kEarLength = dsound::EarFilter::kReach;
 // gain of each row on each mix bin
 struct Gains {
     float bin[kRows][kBins];
+    float side;  // of the ears on the side speakers
     uint32_t used[kRows];  // a bit for each bin with a level
 };
 
@@ -306,6 +308,7 @@ struct Shown {
 
 struct Voice {
     uint32_t obj = 0;
+    uint32_t creator = 0;  // for dsound::SetLevelHook, buffers only
     bool stream = false;
     int refs = 1;
     // format
@@ -376,6 +379,7 @@ struct Voice {
     // a 3D voice's HRTF rows, left and right ear, and its recent samples, kept twice to be read in one piece
     const uint8_t* ear_row[2] = {};
     float ear[kEarLength * 2] = {};
+    int32_t side_mb = -10000;  // of data3d, for the side speakers
     uint32_t ear_pos = 0;
     // ADPCM block cache: the block read last and the one read before it, a frame between two blocks reads both
     int64_t block[2] = {-1, -1};
@@ -426,6 +430,7 @@ thread_local std::vector<Done> t_flushed;  // told by the STREAM call that flush
 bool g_started = false;
 uint32_t g_ds = 0;
 dsound::MixHook g_mix_hook = nullptr;
+dsound::LevelHook g_level_hook = nullptr;
 bool g_own_effects = false;  // SetMixHook's effects
 // IDirectSound_SetMixBinHeadroom: the voice processor halves a bin per step, 1 for every bin but the last by default
 uint8_t g_bin_headroom[kBins] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -445,6 +450,19 @@ struct {
 } g_effects_image;
 bool g_remixing = false;  // a capture plays instead of a title: no guest allocators, no callbacks
 bool g_remix_surround = false;
+
+// a console has no side speakers: what is captured is 5.1, as it would be mixed again
+bool HasSides() { return !g_remixing && !dsound::g_capture && audio::HasSides(); }
+
+float g_head_size = 1;
+std::unordered_map<const uint8_t*, dsound::EarFilter> g_ears;  // made for that head
+
+dsound::EarFilter EarOf(const uint8_t* row) {
+    if (g_head_size == 1 || !row) return dsound::EarFilter(row);
+    auto [at, added] = g_ears.try_emplace(row);
+    if (added) at->second = dsound::EarFilter(row, g_head_size);
+    return at->second;
+}
 
 bool IsSurround() { return g_remixing ? g_remix_surround : audio::IsSurround(); }
 
@@ -593,6 +611,7 @@ std::span<const uint8_t> BinsOf(const Voice& v) {
 // filters, and on a stereo console the back crosstalk pair is silent.
 struct Place : VoiceData {
     bool on = false;
+    int32_t side = kSilent;  // mB, the side speakers' part of a 3D voice
     float wave_db = 0;  // what the LFO takes off every slot
     float envelope = 1;
     const uint8_t* ear_row[2] = {};  // HRTF rows, left and right ear
@@ -660,8 +679,18 @@ Gains SlotGains(const Voice& v, const Place& at) {
             g.used[to.row] |= 1u << to.bin;
         }
     }
+    // the front pair's level, as loud as the image's own gains make a sound that is half in front and half behind
+    if (at.on && at.side > kSilent && n >= 4 && !v.output) {
+        constexpr float kImageGain = 0.707f;
+        int32_t mb = v.bin_mb[kCrosstalkFrontLeft] + v.volume_mb - v.headroom_mb;
+        float level = SlotGain(mb + ClampLevel(at.distance + at.direct + at.side), at.wave_db);
+        g.side = std::ldexp(level, -g_bin_headroom[kCrosstalkFrontLeft]) * kImageGain * at.envelope;
+    }
     return g;
 }
+
+std::vector<float> g_sides;  // the block's side speakers, frames of two
+float* g_sides_now = nullptr;  // in it, for the pass being mixed
 
 float Dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
@@ -720,6 +749,10 @@ int32_t DistanceLevel(const Voice& v, float dist) {
     if (std::isnan(dist)) return kSilent;
     if (dist <= v.min_dist) return 0;
     if (v.mute_past_max && dist >= v.max_dist) return kSilent;
+    if (v.curve.empty() && XDK_Rolloff_WholeDistance && dist < v.max_dist) {
+        float whole = dist / v.min_dist * v.rolloff_factor * g_rolloff_factor;
+        return whole > 1 ? WholeLevel(-2000 * std::log10(double(whole))) : 0;
+    }
     if (v.curve.empty()) {
         float past = (std::min(dist, v.max_dist) / v.min_dist - 1) * v.rolloff_factor * g_rolloff_factor;
         return past > 0 ? WholeLevel(-2000 * std::log10(1.0 + past)) : 0;
@@ -816,10 +849,19 @@ void WorkOut(Voice& v) {
     // a surround console splits the crosstalk pairs, stereo and headphones play the front alone
     if (IsSurround() && !g_headphones) {
         float back = BackShare(at.azimuth, at.elevation, dist * v.distance_factor * g_distance_factor);
-        at.front = LevelOf(1 - back, 1000);
-        at.back = LevelOf(back, 1000);
+        v.side_mb = kSilent;
+        if (HasSides()) {  // the part both pairs share to sound from the side has speakers of its own
+            float side = 1 - std::fabs(2 * back - 1);
+            v.side_mb = LevelOf(side, 1000);
+            at.front = LevelOf(std::max(1 - 2 * back, 0.0f), 1000);
+            at.back = LevelOf(std::max(2 * back - 1, 0.0f), 1000);
+        } else {
+            at.front = LevelOf(1 - back, 1000);
+            at.back = LevelOf(back, 1000);
+        }
     } else {
         at.back = kSilent;
+        v.side_mb = kSilent;
     }
     if (XDK_Centre_Share == 0) return;
     if (CentreIsFifth(v) || XDK_Centre_Share == 4) {
@@ -895,6 +937,7 @@ Place Locate(const Voice& v) {
     Place at;
     if (v.use_data) {
         static_cast<VoiceData&>(at) = v.data3d;
+        at.side = v.side_mb;
         at.distance = ClampLevel(at.distance + at.cone);
     } else {
         at.azimuth = v.data3d.azimuth;
@@ -910,7 +953,15 @@ Place Locate(const Voice& v) {
 
 Gains Levels(const Voice& v, const Place& at) {
     if (v.muted && v.muted()) return {};
-    return SlotGains(v, at);
+    Gains g = SlotGains(v, at);
+    float level = g_level_hook && v.creator ? g_level_hook(v.creator) : 1;
+    if (level != 1) {
+        for (auto& row : g.bin) {
+            for (float& gain : row) gain *= level;
+        }
+        g.side *= level;
+    }
+    return g;
 }
 
 // a row's level on one bin
@@ -1094,7 +1145,7 @@ int32_t PitchOf(const Voice& v, const Place& at) {
     return std::clamp(pitch, kLowest, kHighest);
 }
 
-// adds the voice to the bins, kFrame samples of kBins interleaved
+// adds the voice to the bins, kFrame samples of kBins interleaved, and its ears to the side speakers
 void MixVoice(Voice& v, float* bins) {
     Place at = Locate(v);
     float wave = v.lfo[0].Next();
@@ -1102,8 +1153,8 @@ void MixVoice(Voice& v, float* bins) {
     at.wave_db = v.lfo[0].volume * wave / 8;
     if (!v.ear_row[0]) std::copy_n(at.ear_row, 2, v.ear_row);
     bool ears = at.on;
-    const dsound::EarFilter from[2] = {dsound::EarFilter(v.ear_row[0]), dsound::EarFilter(v.ear_row[1])};
-    const dsound::EarFilter to[2] = {dsound::EarFilter(at.ear_row[0]), dsound::EarFilter(at.ear_row[1])};
+    const dsound::EarFilter from[2] = {EarOf(v.ear_row[0]), EarOf(v.ear_row[1])};
+    const dsound::EarFilter to[2] = {EarOf(at.ear_row[0]), EarOf(at.ear_row[1])};
     uint32_t channels = std::min<uint32_t>(v.channels, kMaxChannels);
     float bent = 32 * (v.lfo[0].pitch * wave + v.lfo[1].pitch * pitch_wave);
     // the chip cuts it to 16 bits
@@ -1154,6 +1205,11 @@ void MixVoice(Voice& v, float* bins) {
         for (Lane& lane : lanes) {
             frame[lane.bin] += row[lane.row] * lane.gain;
             lane.gain += lane.step;
+        }
+        if (v.gain.side != 0 || target.side != 0) {
+            float side = (v.gain.side + (target.side - v.gain.side) * part);
+            g_sides_now[size_t(i) * 2] += row[kLeftEar] * side;
+            g_sides_now[size_t(i) * 2 + 1] += row[kRightEar] * side;
         }
         if (samples && !Advance(v)) break;
         v.speed *= bend;
@@ -1632,18 +1688,35 @@ void Render(float* out, uint32_t frames) {
     auto began = std::chrono::steady_clock::now();
     static std::vector<float> bins;  // the output thread alone renders
     bins.assign(size_t(frames) * kBins, 0.0f);
+    g_sides.assign(size_t(frames) * 2, 0.0f);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (dsound::g_capture) CaptureSources();
-    static bool surround = IsSurround();
-    if (surround != IsSurround()) {  // the player changed the speakers
-        surround = !surround;
+    static bool surround = IsSurround(), sides = HasSides();
+    if (surround != IsSurround() || sides != HasSides()) {  // the player changed the speakers
+        surround = IsSurround();
+        sides = HasSides();
         for (auto& [obj, v] : g_voices) v.changed = true;
         ApplyToAll();
     }
-    for (uint32_t i = 0; i < frames; i += kFrame) Mix(&bins[size_t(i) * kBins]);
+    for (uint32_t i = 0; i < frames; i += kFrame) {
+        g_sides_now = &g_sides[size_t(i) * 2];
+        Mix(&bins[size_t(i) * kBins]);
+    }
+    // the sides go out where the front crosstalk pair, now done with, was
+    static_assert(kCrosstalkFrontLeft == audio::kConsoleChannels && kCrosstalkFrontRight + 1 == audio::kChannels);
+    auto sides_in = [&] {
+        for (uint32_t i = 0; i < frames; i++) {
+            const float* side = &g_sides[size_t(i) * 2];
+            float* frame = &bins[size_t(i) * kBins];
+            std::copy_n(side, 2, frame + kCrosstalkFrontLeft);
+            frame[kSub] += (side[0] + side[1]) * 0.707f;  // the image sends the other pairs there too, at half
+        }
+    };
+    if (!g_own_effects) sides_in();
     if (g_mix_hook) g_mix_hook(bins.data(), frames);
+    if (g_own_effects) sides_in();
     // the speaker bins in their order, without an effects image nothing has cut them yet
-    static_assert(kFrontLeft == 0 && kBackRight + 1 == audio::kChannels);
+    static_assert(kFrontLeft == 0 && kBackRight + 1 == audio::kConsoleChannels);
     for (uint32_t i = 0; i < frames; i++) {
         const float* speakers = &bins[size_t(i) * kBins];
         float* to = &out[size_t(i) * audio::kChannels];
@@ -2325,12 +2398,13 @@ uint32_t CreateBuffer(Voice& v, const uint32_t* a) {
 }
 const Listed kListCreateBuffer("CreateBuffer", false, CreateBuffer);
 
-uint32_t NewBuffer(uint32_t desc, uint32_t out) {
+uint32_t NewBuffer(uint32_t creator, uint32_t desc, uint32_t out) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Start();
     uint32_t obj = mem::AllocSystem(0x40);
     std::memset(HostPtr(obj), 0, 0x40);
     g_voices[obj].obj = obj;
+    g_voices[obj].creator = creator;
     const uint32_t a[2] = {obj, desc};
     if (uint32_t error = CallVoice("CreateBuffer", CreateBuffer, a, 2)) {
         EndVoice(g_voices[obj]);
@@ -2746,8 +2820,8 @@ HLE_STDCALL(IDirectSound_GetOutputLevels, 3) {
 
 // buffers
 
-HLE_STDCALL(DirectSoundCreateBuffer, 2) { return NewBuffer(a[0], a[1]); }
-HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2]); }
+HLE_STDCALL(DirectSoundCreateBuffer, 2) { return NewBuffer(R32(ctx.esp), a[0], a[1]); }
+HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(R32(ctx.esp), a[1], a[2]); }
 
 // DSI3DL2BUFFER: direct, direct HF, room, room HF, room rolloff, then obstruction and occlusion, each an HF level and
 // the ratio of it that the lows lose too
@@ -3335,6 +3409,18 @@ void dsound::SetMixHook(MixHook hook, bool effects) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_mix_hook = hook;
     g_own_effects = effects;
+}
+
+void dsound::SetHeadSize(float size) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (size == g_head_size) return;
+    g_head_size = size;
+    g_ears.clear();
+}
+
+void dsound::SetLevelHook(LevelHook hook) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_level_hook = hook;
 }
 
 void dsound::MuteStream(uint32_t stream, bool (*muted)()) {

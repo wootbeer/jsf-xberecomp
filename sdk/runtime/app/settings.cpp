@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -93,15 +94,6 @@ Settings& Get() {
     return s;
 }
 
-bool GameKeepsPlayers() {
-    static const bool keeps = [] {
-        toml::table game;
-        if (kGame.save) kGame.save(&game);
-        return game.contains(PlayerKey(0));
-    }();
-    return keeps;
-}
-
 int KeyboardPort() {
     for (int port = 0; port < kPorts; port++)
         if (Get().players[port].keyboard) return port;
@@ -135,9 +127,10 @@ void Load() {
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
     s.async_shaders = t["async_shaders"].value_or(s.async_shaders);
+    s.hold_frames = t["hold_frames"].value_or(s.hold_frames);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
     s.pause_on_focus_loss = t["pause_on_focus_loss"].value_or(s.pause_on_focus_loss);
-    s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputMono);
+    s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputLast);
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
@@ -168,6 +161,7 @@ toml::table Table() {
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
                   {"async_shaders", s.async_shaders},
+                  {"hold_frames", s.hold_frames},
                   {"join_ip", s.join_ip},
                   {"pause_on_focus_loss", s.pause_on_focus_loss},
                   {"audio_output", int64_t(s.audio_output)}};
@@ -202,7 +196,11 @@ void LogSettings() {
     std::istringstream lines(text.str());
     LOGR("Settings:");
     for (std::string line; std::getline(lines, line);)
-        if (!line.empty()) LOGR("  %s", line.c_str());
+        // whose game was joined last is nobody else's business
+        if (size_t is = line.find(" = "); is != line.npos && !line.ends_with("''") &&
+                                          (line.substr(0, is).ends_with("join_ip") || line.substr(0, is).ends_with("address")))
+            LOGR("  %s = (set)", line.substr(0, is).c_str());
+        else if (!line.empty()) LOGR("  %s", line.c_str());
 }
 
 Mode Desktop() {
@@ -292,6 +290,35 @@ Mode CachedOutput() {
     return mode;
 }
 
+Mode Shown() {
+    static std::atomic<uint64_t> last{0};  // kept while the window is minimized
+    RECT r{};
+    if (Get().display_mode != DisplayMode::Windowed || !Window() || !IsWindowVisible(static_cast<HWND>(Window())) ||
+        !GetClientRect(static_cast<HWND>(Window()), &r))
+        return CachedOutput();
+    if (r.right > 0 && r.bottom > 0) last = uint64_t(r.right) << 32 | uint32_t(r.bottom);
+    uint64_t v = last;
+    return v ? Mode{uint32_t(v >> 32), uint32_t(v)} : CachedOutput();
+}
+
+// Shown once it has stayed the same for a moment: every picture is made anew for another size, too much for each step
+// of a drag
+static uint32_t SettledHeight() {
+    static std::mutex lock;
+    static uint32_t settled = 0, seen = 0;
+    static ULONGLONG since = 0;
+    constexpr ULONGLONG kStill = 300;
+    uint32_t h = Shown().height;
+    ULONGLONG now = GetTickCount64();
+    std::lock_guard<std::mutex> guard(lock);
+    if (h != seen) {
+        seen = h;
+        since = now;
+    }
+    if (!settled || now - since >= kStill) settled = h;
+    return settled;
+}
+
 // asked per frame and per HUD quad: CachedOutput costs a monitor lookup, the registry only on a change
 bool Widescreen() {
     Mode m = CachedOutput();
@@ -304,7 +331,7 @@ float FrameAspect() {
 }
 
 float RenderScale(uint32_t guest_height) {
-    float h = CachedOutput().height * (Get().render_percent / 100.0f);
+    float h = SettledHeight() * (Get().render_percent / 100.0f);
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
 }
 

@@ -23,6 +23,7 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/backend_common.h"
 #include "gpu/capture.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
@@ -152,7 +153,13 @@ void ApplyNow() {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     {
         std::lock_guard lock(UiLock());
-        if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
+        LPARAM at = lp;
+        if (msg == WM_MOUSEMOVE) {
+            int x = int16_t(LOWORD(lp)), y = int16_t(HIWORD(lp));
+            gpu::ToPanel(hwnd, x, y);
+            at = MAKELPARAM(x, y);
+        }
+        if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, at)) return 1;
     }
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
     switch (msg) {

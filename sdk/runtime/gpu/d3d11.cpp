@@ -36,6 +36,7 @@
 #include "gpu/capture.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shader_builds.h"
+#include "gpu/shader_list.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -288,6 +289,7 @@ public:
     Picture* ReadStencil(TargetBase& t) override;
     bool Redraw(const std::string& pixel_hlsl, Picture& out) override;
     bool ReadTexel(Picture& p, uint32_t x, uint32_t y, void* texel) override;
+    bool ReadPixels(Picture& p, std::vector<uint8_t>& out) override;
     bool RunPass(const PassInfo& p, Picture& out) override;
     bool RunPass(const PassInfo& p, TargetBase& out) override;
     void Capture(TargetBase& t, const char* tag, float mul) override;
@@ -380,6 +382,9 @@ private:
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     const Program* EnsureProgram(const PsoKey& k, bool wait);
+    ComPtr<ID3D11VertexShader> EnsureVs(uint64_t hash);
+    ComPtr<ID3D11PixelShader> EnsurePs(uint64_t hash);
+    void BuildKeptShaders();
     const States& EnsureStates(const PsoKey& k);
     bool BindProgram(const PsoKey& k, bool wait);
     void ApplyStates(const State& s, const PsoKey& k, uint32_t stencil_ref);
@@ -494,8 +499,9 @@ private:
 
     ShaderBuilds shaders_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
-    std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> vs_;  // by source hash
-    std::unordered_map<uint64_t, ComPtr<ID3D11PixelShader>> ps_;
+    std::mutex made_lock_;
+    std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> vs_;  // by source hash, under made_lock_
+    std::unordered_map<uint64_t, ComPtr<ID3D11PixelShader>> ps_;   // the same
     ComPtr<ID3D11GeometryShader> point_gs_[2];  // PointHlsl, SpriteHlsl
     std::unordered_map<uint64_t, Program> programs_;  // by shaders, vertex layout and points
     // async shaders: a draw whose shaders are on the build threads is skipped until they are back
@@ -540,8 +546,9 @@ private:
         ComPtr<ID3D11Texture2D> down;
         uint32_t gw = 0;
         uint32_t gh = 0;
+        TextureDesc guest;
         uint32_t next = 0;
-        std::vector<uint8_t> px;  // under late_lock_, rows at GuestPitch
+        std::vector<uint8_t> px;  // under late_lock_, rows packed
         uint64_t px_frame = 0;
         uint64_t px_seq = 0;
         uint64_t delivered = 0;
@@ -599,6 +606,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     if (!CreateDevice()) return false;
     if (!CreateSwapChain(hwnd)) return false;
     CreateBackBufferView();
+    shaders_.Open(L"d3d11");
     CreateBuffers();
     CreatePassStates();
     {
@@ -615,6 +623,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
         hooks_->Settings();
         hooks_->Reset(*this);
     }
+    BuildKeptShaders();
     LOGI("d3d11: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
 }
@@ -1044,7 +1053,10 @@ Target* D3D11Backend::EnsureTarget(const Surface& s, bool depth) {
     uint64_t key = SizedTargetKey(data, depth, gw, gh) | alt;
     UpdateTargetUsed(data);
     auto it = targets_.find(key);
-    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) return &it->second;
+    if (it != targets_.end() && it->second.gw == gw && it->second.gh == gh) {
+        NoteSurface(it->second, s);
+        return &it->second;
+    }
     if (it != targets_.end()) {
         if (bound_rt_ == &it->second || bound_ds_ == &it->second) bound_rt_ = bound_ds_ = nullptr;
         targets_.erase(it);
@@ -1056,9 +1068,7 @@ Target* D3D11Backend::EnsureTarget(const Surface& s, bool depth) {
     if (!CreateTargetResource(t, s) || !CreateTargetViews(t)) return nullptr;
     g_perf.targets++;
     t.data = data;
-    t.bytes = depth ? DepthTargetBytes(s, gw, gh) : GuestPitch(gw) * gh;
-    t.epoch = DirtyEpoch(data);
-    t.sig = MemSig(data, t.bytes);
+    NoteSurface(t, s);
     auto& ref = targets_[key] = std::move(t);
     return &ref;
 }
@@ -1285,7 +1295,7 @@ bool D3D11Backend::DepthPass(ID3D11ShaderResourceView* src, bool ms, ID3D11Depth
 
 bool D3D11Backend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
-    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
+    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(DepthOf(s), true) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
@@ -1362,6 +1372,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int st
     bool feedback = &t == draw_rt_;
     stages.rt[stage] = true;
     info.flags |= kTexTarget;
+    info.opaque = WithoutAlpha(d.format);
     if (!t.depth && LatchCpuWrite(t)) {
         Surface su;
         su.header = s.textures[size_t(stage)];
@@ -1679,6 +1690,53 @@ void D3D11Backend::BuildPipelineKey(const State& s, const Assembled& a, uint64_t
     KeyRasterizer(s, a, k);
 }
 
+// any thread
+ComPtr<ID3D11VertexShader> D3D11Backend::EnsureVs(uint64_t hash) {
+    {
+        std::lock_guard lock(made_lock_);
+        auto it = vs_.find(hash);
+        if (it != vs_.end()) return it->second;
+    }
+    ComPtr<ID3D11VertexShader> made;
+    if (ID3DBlob* code = shaders_.Code(hash))
+        dev_->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &made);
+    std::lock_guard lock(made_lock_);
+    return vs_.try_emplace(hash, std::move(made)).first->second;
+}
+
+ComPtr<ID3D11PixelShader> D3D11Backend::EnsurePs(uint64_t hash) {
+    {
+        std::lock_guard lock(made_lock_);
+        auto it = ps_.find(hash);
+        if (it != ps_.end()) return it->second;
+    }
+    ComPtr<ID3D11PixelShader> made;
+    if (ID3DBlob* code = shaders_.Code(hash))
+        dev_->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &made);
+    std::lock_guard lock(made_lock_);
+    return ps_.try_emplace(hash, std::move(made)).first->second;
+}
+
+// the shaders earlier runs drew with, then those the title is known for, before it asks for them
+void D3D11Backend::BuildKeptShaders() {
+    auto start = std::chrono::steady_clock::now();
+    std::vector<PsoKey> kept = shaders_.Store().Pipelines(msaa_);
+    std::vector<ListedDraw> listed = ListedDraws(scale_, 1);
+    for (const PsoKey& k : kept) {
+        PostBuild([this, vh = k.vs, ph = k.ps] {
+            EnsureVs(vh);
+            EnsurePs(ph);
+        }, true);
+    }
+    for (ListedDraw& d : listed) {
+        PostBuild([this, d = std::move(d)] {
+            EnsureVs(shaders_.Register(d.VertexHlsl(), "main", "vs_5_0"));
+            EnsurePs(shaders_.Register(d.PixelHlsl(), "main", "ps_5_0"));
+        }, true);
+    }
+    LogBuilt(kept.size() + listed.size(), start);
+}
+
 // the program for the key's shaders, vertex layout and points, made once; null while the build threads compile it
 const Program* D3D11Backend::EnsureProgram(const PsoKey& k, bool wait) {
     bool points = k.topo == uint32_t(Topology::Points);
@@ -1686,26 +1744,27 @@ const Program* D3D11Backend::EnsureProgram(const PsoKey& k, bool wait) {
     uint64_t key = Hash(k.elements, sizeof(k.elements), Hash(shaders, sizeof(shaders), k.regs));
     auto it = programs_.find(key);
     if (it != programs_.end()) return &it->second;
-    bool async = app::Get().async_shaders && !wait && !cap_.file;
+    bool async = app::Get().async_shaders && !g_draw_all && !wait && !cap_.file;
     if (async && (!shaders_.Ready(k.vs) || !shaders_.Ready(k.ps))) {
         unfinished_ = true;
         if (!building_.insert(key).second) return nullptr;
+        LOGI("a draw waits for its shaders");
+        shaders_.Store().AddPipeline(k);
         PostBuild([this, vh = k.vs, ph = k.ps] {
-            shaders_.Code(vh);
-            shaders_.Code(ph);
+            EnsureVs(vh);
+            EnsurePs(ph);
         });
         return nullptr;
     }
     PerfScope perf_compile{g_perf.compile};
     g_perf.psos++;
+    shaders_.Store().AddPipeline(k);
     Program& p = programs_[key];
     ID3DBlob* vs = shaders_.Code(k.vs);
     ID3DBlob* ps = shaders_.Code(k.ps);
     if (!vs || !ps) return &p;
-    ComPtr<ID3D11VertexShader>& v = vs_[k.vs];
-    if (!v) dev_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &v);
-    ComPtr<ID3D11PixelShader>& f = ps_[k.ps];
-    if (!f) dev_->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &f);
+    ComPtr<ID3D11VertexShader> v = EnsureVs(k.vs);
+    ComPtr<ID3D11PixelShader> f = EnsurePs(k.ps);
     // a point is drawn as its whole console pixel, or a sprite as its square, by a geometry shader
     if (points) {
         ComPtr<ID3D11GeometryShader>& gs = point_gs_[k.sprite];
@@ -1935,6 +1994,11 @@ void D3D11Backend::DrawGeometry(const Assembled& a) {
     ID3D11Buffer* raw[16];
     UINT strides[16];
     UINT offsets[16];
+    UINT ibytes = a.index_count * (a.index16 ? 2 : 4);
+    // all of a draw's data before or behind the ring's end: starting it again gives up what the draw has put in it
+    uint64_t need = ibytes ? ibytes + 4 : 0;
+    for (uint32_t i = 0; i < a.buffer_count; i++) need += uint64_t(a.buffers[i].bytes) + 16;
+    if (ring_pos_ + need > kRingBytes) ring_pos_ = kRingBytes;
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         offsets[i] = Stream(b.src, b.bytes, 16, bufs[i]);
@@ -1948,7 +2012,6 @@ void D3D11Backend::DrawGeometry(const Assembled& a) {
         return;
     }
     ComPtr<ID3D11Buffer> ib;
-    UINT ibytes = a.index_count * (a.index16 ? 2 : 4);
     UINT at = Stream(a.index_src, ibytes, 4, ib);
     ctx_->IASetIndexBuffer(ib.Get(), a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, at);
     ctx_->DrawIndexed(a.index_count, 0, a.base_vertex);
@@ -2229,6 +2292,16 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         ClearTarget(*t, s, c, rs);
         if (t->depth) LatchDepthWrite(*t);
     }
+    if (!ds) return;
+    // the parts of the depth surface that smaller pictures use (DepthOf) are the same memory
+    uint64_t alt = 0;
+    if (hooks_) hooks_->TargetKey(s.zs, true, alt);
+    for (auto& [key, t] : targets_) {
+        if (&t == ds || !t.depth || t.data != ds->data) continue;
+        if (key != (SizedTargetKey(t.data, true, t.gw, t.gh) | alt)) continue;
+        ClearTarget(t, s, c, rs);
+        LatchDepthWrite(t);
+    }
 }
 
 // one Blit per rect: for formats or scales that differ
@@ -2417,18 +2490,17 @@ void D3D11Backend::UploadGammaRamp() {
 }
 
 void D3D11Backend::BlitFrame(Pic& shown) {
-    float aspect = g_shown_aspect;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
-    D3D11_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
+    FrameViews views = ViewsOf(float(bb_w_), float(bb_h_));
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
-    ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
     float rows[12];
-    Blit(shown.srv.Get(), uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr});
+    BlitOptions o{.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr};
+    for (uint32_t i = 0; i < views.count; i++) {
+        const FrameView& v = views.at[i];
+        D3D11_VIEWPORT vp{v.x, v.y, v.w, v.h, 0, 1};
+        ctx_->RSSetViewports(1, &vp);
+        Blit(shown.srv.Get(), v.uv, o);
+    }
 }
 
 void D3D11Backend::RenderUi() {
@@ -2438,7 +2510,7 @@ void D3D11Backend::RenderUi() {
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    ImGui_ImplDX11_RenderDrawData(PanelDraws());
 }
 
 void D3D11Backend::DrawFrame(Pic* shown) {
@@ -2563,7 +2635,7 @@ void D3D11Backend::Present(const Surface& front) {
     DrawFrame(shown);
     // a frame missing draws is not shown, the last whole one stays up
     auto now = std::chrono::steady_clock::now();
-    bool hold = unfinished_ && now - shown_t_ < kHoldMax;
+    bool hold = unfinished_ && app::Get().hold_frames && now - shown_t_ < kHoldMax;
     unfinished_ = false;
     if (!hold) {
         bool vsync = app::Get().vsync;
@@ -2648,6 +2720,15 @@ void D3D11Backend::ReadRows(ID3D11Texture2D* staging, uint32_t w, uint32_t h, ui
 }
 
 // a BGRA copy source to the CPU, rows packed; waits for the GPU
+bool D3D11Backend::ReadPixels(Picture& picture, std::vector<uint8_t>& out) {
+    Pic& p = static_cast<Pic&>(picture);
+    if (!p.rtv || p.fmt != kBgra) return false;
+    ComPtr<ID3D11Resource> res;
+    ComPtr<ID3D11Texture2D> texture;
+    p.rtv->GetResource(&res);
+    return SUCCEEDED(res.As(&texture)) && ReadBack(texture.Get(), p.w, p.h, out);
+}
+
 bool D3D11Backend::ReadBack(ID3D11Texture2D* res, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
     D3D11_TEXTURE2D_DESC td = Texture2DDesc(kBgra, w, h);
     td.Usage = D3D11_USAGE_STAGING;
@@ -2687,13 +2768,7 @@ void D3D11Backend::Sync(uint32_t data, uint32_t) {
     if (!src.res) return;
     std::vector<uint8_t> px;
     if (!ReadBack(src.res, t.gw, t.gh, px)) return;
-    // color targets are 32 bit linear in guest memory, the pitch rounds to 64 bytes
-    uint32_t pitch = GuestPitch(t.gw);
-    uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
-    for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
-    t.read = std::move(px);
-    t.drawn = false;
-    t.sig = MemSig(t.data, t.bytes);
+    FinishSync(t, std::move(px));
 }
 
 // A NOOVERWRITE lock: the console reads whatever the GPU has finished, so a surface locked every frame gets the newest
@@ -2710,9 +2785,7 @@ bool D3D11Backend::DeliverLate(uint32_t data) {
     Late& l = it->second;
     if (presents_seen_.load() - l.px_frame > uint64_t(kLateCopies) + 1) return false;
     if (l.px_seq > l.delivered) {
-        uint32_t pitch = GuestPitch(l.gw);
-        uint8_t* dst = static_cast<uint8_t*>(kernel::HostPtr(data));
-        for (uint32_t y = 0; y < l.gh; y++) std::memcpy(dst + size_t(y) * pitch, &l.px[size_t(y) * pitch], l.gw * 4);
+        StoreTarget(l.guest, l.px.data(), l.gw * 4);
         l.delivered = l.px_seq;
     }
     return true;
@@ -2728,8 +2801,8 @@ void D3D11Backend::PollLate() {
             if (ctx_->GetData(l.done[slot].Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
             l.pending[slot] = false;
             if (l.px_seq && l.frame[slot] < l.px_frame) continue;
-            l.px.resize(size_t(GuestPitch(l.gw)) * l.gh);
-            ReadRows(l.rb[slot].Get(), l.gw, l.gh, l.px.data(), GuestPitch(l.gw));
+            l.px.resize(size_t(l.gw) * 4 * l.gh);
+            ReadRows(l.rb[slot].Get(), l.gw, l.gh, l.px.data(), l.gw * 4);
             l.px_frame = l.frame[slot];
             l.px_seq++;
         }
@@ -2777,6 +2850,7 @@ void D3D11Backend::RecordLate(uint32_t data) {
     std::lock_guard lock(late_lock_);
     Late& l = late_[data];
     if (l.gw != t.gw || l.gh != t.gh) ResetLate(l, t);
+    l.guest = t.guest;
     // a copy for a later lock, unless the GPU is a whole ring behind
     if (l.pending[l.next]) return;
     CopySource src = PrepareCopySource(t, {.into = l.down.Get()});

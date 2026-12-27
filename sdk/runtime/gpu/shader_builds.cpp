@@ -21,6 +21,7 @@ struct Pool {
     std::condition_variable wake;
     std::condition_variable idle;  // running fell to 0
     std::deque<std::function<void()>> jobs;
+    std::deque<std::function<void()>> later;  // run when jobs is empty
     bool started = false;
     int running = 0;
 };
@@ -37,9 +38,10 @@ void Run() {
         std::function<void()> job;
         {
             std::unique_lock lock(p.lock);
-            p.wake.wait(lock, [&] { return !p.jobs.empty(); });
-            job = std::move(p.jobs.front());
-            p.jobs.pop_front();
+            p.wake.wait(lock, [&] { return !p.jobs.empty() || !p.later.empty(); });
+            auto& from = p.jobs.empty() ? p.later : p.jobs;
+            job = std::move(from.front());
+            from.pop_front();
             p.running++;
         }
         job();
@@ -58,21 +60,29 @@ void StartThreads() {
 
 }  // namespace
 
-void PostBuild(std::function<void()> job) {
+void PostBuild(std::function<void()> job, bool later) {
     Pool& p = Builds();
     {
         std::lock_guard lock(p.lock);
-        p.jobs.push_back(std::move(job));
+        (later ? p.later : p.jobs).push_back(std::move(job));
         if (!p.started) StartThreads();
         p.started = true;
     }
     p.wake.notify_one();
 }
 
+void LogBuilt(size_t draws, std::chrono::steady_clock::time_point start) {
+    PostBuild([draws, start] {
+        std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+        LOGR("shaders: %u draws ready after %.1f s", uint32_t(draws), took.count());
+    }, true);
+}
+
 void DropBuilds() {
     Pool& p = Builds();
     std::unique_lock lock(p.lock);
     p.jobs.clear();
+    p.later.clear();
     p.idle.wait(lock, [&] { return p.running == 0; });
 }
 
@@ -85,6 +95,15 @@ ComPtr<ID3DBlob> ShaderBuilds::CompileDxbc(const std::string& src, const std::st
     if (SUCCEEDED(hr)) return code;
     if (err) errors = static_cast<const char*>(err->GetBufferPointer());
     return nullptr;
+}
+
+void ShaderBuilds::Open(const wchar_t* api) {
+    store_.Open(api, [this](uint64_t hash, ComPtr<ID3DBlob> code) {
+        std::lock_guard lock(lock_);
+        Shader& s = shaders_[hash];
+        s.code = std::move(code);
+        s.state = State::Done;
+    });
 }
 
 uint64_t ShaderBuilds::Register(std::string src, const char* entry, const char* profile) {
@@ -120,6 +139,7 @@ ID3DBlob* ShaderBuilds::Code(uint64_t hash) {
         LOGE("%s compile failed: %s", s.profile.c_str(), errors.c_str());
         LOGE("%s", s.text.c_str());
     }
+    store_.AddCode(hash, code.Get());
     lock.lock();
     s.code = std::move(code);
     s.text = {};

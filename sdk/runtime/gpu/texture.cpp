@@ -331,10 +331,35 @@ bool Describe(uint32_t header, TextureDesc& d) {
     return InGuestMemory(header, d);
 }
 
+// the PS_TEXTUREMODES of a stage, 0 under the fixed function
+static uint32_t TextureMode(const State& s, int stage) {
+    if (!s.ps && !s.simple[kMPsCombinerCount >> 2]) return 0;
+    return s.rs[kRsPsTextureModes] >> (stage * 5) & 0x1F;
+}
+
+bool IsBent(const State& s, int stage) {
+    uint32_t mode = TextureMode(s, stage);
+    return mode == 6 || mode == 7;  // bumpenvmap, and with luminance
+}
+
+// Whether a stage's texture bends another's coordinates. The bend is signed, and the title need not say so by the colour
+// signs: noise about zero, filtered as plain bytes, would jump from one end to the other between texels
+static bool Bends(const State& s, int stage) {
+    uint32_t input = s.simple[kMPsInputTexture >> 2];
+    const uint32_t from[4] = {4, 0, input >> 16 & 0xF, input >> 20 & 0xF};
+    for (int i = 1; i < 4; i++)
+        if (IsBent(s, i) && from[i] == uint32_t(stage)) return true;
+    return false;
+}
+
 bool DescribeStage(const State& s, int stage, TextureDesc& d) {
     uint32_t header = s.textures[size_t(stage)];
     if (!header || !Describe(header, d)) return false;
-    if (Format(d.format).host == Host::BGRA8) d.sign = s.tss[size_t(stage)][kTssColorSign] >> 28;
+    if (Format(d.format).host == Host::BGRA8) {
+        constexpr uint32_t kGreen = 4, kBlue = 8;
+        d.sign = s.tss[size_t(stage)][kTssColorSign] >> 28;
+        if (Bends(s, stage)) d.sign |= kGreen | kBlue;
+    }
     return true;
 }
 
@@ -436,6 +461,63 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
     FlipSigns(d.sign, out);
 }
 
+namespace {
+// where each texel of a one level surface is, in bytes from its start
+template <class Fn>
+void ForEachTexel(const TextureDesc& d, uint32_t bpp, Fn&& fn) {
+    uint32_t mx, my, mz;
+    SwizzleMasks(d.width, d.height, 1, mx, my, mz);
+    std::vector<uint32_t> column(d.width);
+    for (uint32_t x = 0; x < d.width; x++) column[x] = (d.linear ? x : Deposit(x, mx)) * bpp;
+    for (uint32_t y = 0; y < d.height; y++) {
+        size_t row = d.linear ? size_t(y) * d.pitch : size_t(Deposit(y, my)) * bpp;
+        for (uint32_t x = 0; x < d.width; x++) fn(x, y, row + column[x]);
+    }
+}
+}  // namespace
+
+bool StoreSurface(const TextureDesc& d, const uint8_t* bgra, uint32_t row_pitch) {
+    if (!d.data) return false;
+    uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(d.data));
+    const FormatInfo& f = Format(d.format);
+    if (f.depth || f.compressed || f.host != Host::BGRA8) return false;
+    if (f.bits == 32) {
+        if (d.linear) {
+            for (uint32_t y = 0; y < d.height; y++) {
+                std::memcpy(guest + size_t(y) * d.pitch, bgra + size_t(y) * row_pitch, size_t(d.width) * 4);
+            }
+            return true;
+        }
+        ForEachTexel(d, 4, [&](uint32_t x, uint32_t y, size_t at) {
+            std::memcpy(guest + at, bgra + size_t(y) * row_pitch + x * 4, 4);
+        });
+        return true;
+    }
+    uint32_t f16 = d.format;
+    bool r565 = f16 == 0x05 || f16 == 0x11, a1555 = f16 == 0x02 || f16 == 0x10, x1555 = f16 == 0x03 || f16 == 0x1C;
+    if (!r565 && !a1555 && !x1555) return false;
+    ForEachTexel(d, 2, [&](uint32_t x, uint32_t y, size_t at) {
+        const uint8_t* c = bgra + size_t(y) * row_pitch + x * 4;
+        uint32_t v = r565 ? uint32_t(c[2] >> 3) << 11 | uint32_t(c[1] >> 2) << 5 | c[0] >> 3
+                          : uint32_t(c[2] >> 3) << 10 | uint32_t(c[1] >> 3) << 5 | c[0] >> 3;
+        if (x1555 || (a1555 && c[3] & 0x80)) v |= 0x8000;
+        uint16_t texel = uint16_t(v);
+        std::memcpy(guest + at, &texel, 2);
+    });
+    return true;
+}
+
+void LoadSurface(const TextureDesc& d, std::vector<uint8_t>& bgra) {
+    const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+    uint32_t pitch;
+    if (Format(d.format).bits != 32) return DecodeLevel(d, 0, 0, guest, nullptr, bgra, pitch);
+    // as they are, the unused byte too
+    bgra.resize(size_t(d.width) * d.height * 4);
+    ForEachTexel(d, 4, [&](uint32_t x, uint32_t y, size_t at) {
+        std::memcpy(&bgra[(size_t(y) * d.width + x) * 4], guest + at, 4);
+    });
+}
+
 uint32_t LinearColorFormat(uint32_t f) {
     switch (f) {
         case 0x06: return 0x12;
@@ -459,13 +541,35 @@ uint32_t LinearDepthFormat(uint32_t f) {
 
 void SurfaceSize(const Surface& s, uint32_t& w, uint32_t& h) {
     TextureDesc d;
-    if (Describe(s.header, d)) {
+    if (s.w && s.h) {
+        w = s.w;
+        h = s.h;
+    } else if (Describe(s.header, d)) {
         w = d.width;
         h = d.height;
     } else {
         w = 640;
         h = 480;
     }
+}
+
+bool WithoutAlpha(uint32_t f) {
+    switch (f) {
+        case 0x00: case 0x03: case 0x05: case 0x07:  // L8, X1R5G5B5, R5G6B5, X8R8G8B8
+        case 0x11: case 0x13: case 0x1C: case 0x1E:  // the linear ones
+            return true;
+        default: return false;
+    }
+}
+
+Surface DepthOf(const State& s) {
+    Surface z = s.zs;
+    if (!z.header || !s.rt.header) return z;
+    uint32_t w, h, zw, zh;
+    SurfaceSize(s.rt, w, h);
+    SurfaceSize(z, zw, zh);
+    if (w <= zw && h <= zh && (w != zw || h != zh)) z.w = w, z.h = h;
+    return z;
 }
 
 void MarkDirty(uint32_t res) {

@@ -46,4 +46,6 @@ void HoldGuestTime(bool held) {
     g_version++;
 }
 
+bool GuestTimeHeld() { return g_held_at >= 0; }
+
 }  // namespace kernel

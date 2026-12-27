@@ -55,6 +55,8 @@ thread_local Reading* t_reading = nullptr;
 constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 const char* const kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
+// a draw whose shaders are new: the last whole frame stays up a moment, the frame shows without it, or all wait
+const char* const kNewShaderNames[] = {"HOLD THE PICTURE", "SHOW THE REST", "WAIT FOR IT"};
 const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
 constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan};
 const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
@@ -64,8 +66,8 @@ const char* const kDisplayModeNames[] = {"FULLSCREEN", "BORDERLESS", "WINDOWED"}
 const char* const kColourBlindNames[] = {"OFF", "PROTANOPIA", "DEUTERANOPIA", "TRITANOPIA"};
 const char* const kDumpFormatNames[] = {"PNG", "DDS"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
-                                      audio::kOutputSurround};
-const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "STEREO", "SURROUND"};
+                                      audio::kOutputSurround, audio::kOutputSurround71, audio::kOutputSpatial};
+const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "STEREO", "SURROUND 5.1", "SURROUND 7.1", "WINDOWS SPATIAL"};
 
 // render resolution in percent of the output
 constexpr int kRenderMin = 20;
@@ -86,6 +88,7 @@ enum class RowId {
     Renderer,
     Msaa,
     Aniso,
+    NewShaders,
     PauseOnFocusLoss,
     AudioOutput,
     InputDevices,  // its heading, then the four in order
@@ -118,6 +121,7 @@ constexpr Row kRows[] = {
     {RowId::Renderer, "RENDERER"},
     {RowId::Msaa, "MSAA"},
     {RowId::Aniso, "ANISOTROPIC FILTERING"},
+    {RowId::NewShaders, "WHILE A SHADER IS BUILT"},
     {RowId::Heading, "GENERAL"},
     {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
     {RowId::AudioOutput, "AUDIO MODE"},
@@ -247,6 +251,8 @@ void StepResolution(DisplayChoice& d, int step) {
     d.height = native ? 0 : m.height;
 }
 
+int NewShaders(const Settings& s) { return !s.async_shaders ? 2 : s.hold_frames ? 0 : 1; }
+
 // the setting an ON / OFF row flips, nullptr for any other row
 bool* ToggleFlag(Settings& s, RowId id) {
     switch (id) {
@@ -365,6 +371,12 @@ void Step(RowId id, int step, Settings& s) {
         case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
         case RowId::Msaa: StepTable(kMsaaValues, s.msaa, step); break;
         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
+        case RowId::NewShaders: {
+            int next = Wrap(NewShaders(s), step, int(std::size(kNewShaderNames)));
+            s.async_shaders = next != 2;
+            s.hold_frames = next != 1;
+            break;
+        }
         case RowId::AudioOutput:
             StepTable(kAudioOutputs, s.audio_output, step);
             audio::SetOutputMode(s.audio_output);
@@ -410,6 +422,7 @@ std::string Text(RowId id, Settings& s) {
         case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
         case RowId::Msaa: return kMsaaNames[NearestIndex(kMsaaValues, s.msaa)];
         case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
+        case RowId::NewShaders: return kNewShaderNames[NewShaders(s)];
         case RowId::AudioOutput: return kAudioOutputNames[NearestIndex(kAudioOutputs, s.audio_output)];
         case RowId::Player1:
         case RowId::Player2:
@@ -487,8 +500,7 @@ bool Greyed(RowId id) {
 bool Hidden(RowId id) {
     if (id == RowId::MaxFps) return kGame.title_frame_rate;
     if (id >= RowId::InputDevices && id <= RowId::Player4) return GameKeepsPlayers();
-    auto counter = [](const Option& o) { return std::string_view(o.key) == "fps_counter"; };
-    return id == RowId::FpsCounter && std::any_of(kGame.options.begin(), kGame.options.end(), counter);
+    return id == RowId::FpsCounter && kGame.own_counter;
 }
 
 // The controller. SDL's pads, as ImGui's own support only knows the first XInput one
@@ -516,6 +528,7 @@ std::atomic<bool> g_controller{false};  // used last, not the keyboard or mouse
 std::atomic<bool> g_show_focus{false};  // the controller or arrow keys pick the row, not the mouse
 bool g_hidden_focus = false;            // a row in view has the focus and nothing shows it
 bool g_first_arrow = false;             // this frame's key only showed the focus
+std::atomic<bool> g_left_alone{false};  // LeaveController
 
 bool Pressed(Button button) { return g_pressed_buttons & button; }
 
@@ -549,10 +562,11 @@ void ReadController() {
     uint16_t pressed = held & ~g_held_buttons;
     g_held_buttons = held;
     if (pressed) g_controller = g_show_focus = true;
-    if (OpenHeld(held) && (pressed & kOpenButtons)) Switch();
-    g_pressed_buttons = IsOpen() ? pressed : 0;
+    if (OpenHeld(held) && (pressed & kOpenButtons) && !g_left_alone) Switch();
+    bool used = IsOpen() && !g_left_alone;
+    g_pressed_buttons = used ? pressed : 0;
     // a button held since before the panel opened does nothing on it
-    SendKeys(IsOpen() ? held & (g_sent_buttons | pressed) : 0);
+    SendKeys(used ? held & (g_sent_buttons | pressed) : 0);
 }
 
 // what the game gets from a port. Back and Start come late, so the first one down waits to see if the other follows
@@ -564,16 +578,23 @@ struct Change {
 };
 struct GamePort {
     std::mutex lock;
-    bool kept = false;  // nothing until every button is let go
+    uint32_t kept = 0;  // buttons the game does not get until each is let go: Pad::buttons' bits, then Pad::analog's
     uint16_t now = 0;
     uint16_t shown = 0;
     std::deque<Change> waiting;
 };
 GamePort g_ports[kPorts];
 
-// not the triggers, which can rest a little off zero
-bool AnyHeld(const input::Pad& pad) {
-    return pad.buttons || std::any_of(pad.analog, pad.analog + 6, [](uint8_t v) { return v != 0; });
+// what is held and kept is let go of in the pad
+void LeaveOutKept(GamePort& p, input::Pad& pad) {
+    if (!p.kept) return;
+    constexpr int kPressed = 30;  // a trigger may rest a little off zero
+    uint32_t down = pad.buttons;
+    for (int i = 0; i < 8; i++) down |= uint32_t(pad.analog[i] > kPressed) << (16 + i);
+    p.kept &= down;
+    pad.buttons &= uint16_t(~p.kept);
+    for (int i = 0; i < 8; i++)
+        if (p.kept >> (16 + i) & 1) pad.analog[i] = 0;
 }
 
 uint16_t Late(GamePort& p, uint16_t buttons) {
@@ -741,11 +762,12 @@ bool WentAround(int step) {
 // Pages, the settings first and then the game's tabs
 
 int g_page = 0;
-std::atomic<bool> g_focus_first{true};  // the page's first row takes the focus
+std::atomic<const char*> g_asked{nullptr};  // by ShowTab
+std::atomic<bool> g_focus_first{true};      // the page's first row takes the focus
 
 int PageCount() { return int(g_tabs.size()) + 1; }
 
-const char* PageTitle(int page) { return page ? g_tabs[size_t(page - 1)].title : "RECOMP SETTINGS"; }
+const char* PageTitle(int page) { return page ? g_tabs[size_t(page - 1)].title : "SETTINGS"; }
 
 const Tab* GameTab() { return g_page ? &g_tabs[size_t(g_page - 1)] : nullptr; }
 
@@ -757,6 +779,14 @@ void DrawTabs() {
     if (step) {
         g_page = Wrap(g_page, step, count);
         g_focus_first = true;
+    }
+    if (const char* asked = g_asked.exchange(nullptr)) {
+        for (int i = 1; i < count; i++) {
+            if (std::string_view(g_tabs[size_t(i - 1)].title) == asked) {
+                g_page = i;
+                step = 1;
+            }
+        }
     }
     ImGui::PushStyleColor(ImGuiCol_Tab, g_colors.tab);
     ImGui::PushStyleColor(ImGuiCol_TabHovered, g_colors.tab_hovered);
@@ -924,7 +954,8 @@ void DrawPanel() {
         g_hint = "";
         g_on_option = false;
         g_hidden_focus = false;
-        bool off_rows = rows_only && !g_confirming && !ImGui::IsWindowFocused();
+        bool off_rows = rows_only && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) &&
+                        !ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
         if (g_focus_first || off_rows) ImGui::SetKeyboardFocusHere();
         g_focus_first = false;
         if (const Tab* tab = GameTab()) tab->draw();
@@ -1068,8 +1099,17 @@ bool ButtonRow(const char* label) {
 
 bool IsOpen() { return g_open.load(std::memory_order_relaxed); }
 
+void KeepHeld() {
+    for (GamePort& p : g_ports) {
+        std::lock_guard lock(p.lock);
+        p.kept = ~0u;  // the next read leaves those that are down
+    }
+}
+
 void Toggle() {
-    if (!IsOpen()) {
+    if (IsOpen()) {
+        KeepHeld();
+    } else {
         g_focus_first = true;
         g_show_focus = g_controller.load();
     }
@@ -1077,12 +1117,21 @@ void Toggle() {
     g_display_held = false;
 }
 
+void ShowTab(const char* title) {
+    g_asked = title;
+    if (!IsOpen()) Toggle();
+}
+
+void LeaveController(bool leave) { g_left_alone = leave; }
+
 void Draw(double fps) {
     ImGuiIO& io = ImGui::GetIO();
     ReadController();
     io.KeyRepeatRate = 0.1f;  // held arrows step ten times a second, ImGui's twenty is too fast for settings
-    // whole pixels, or the rows' rounding makes the list longer as it scrolls and its end is never reached
-    io.FontGlobalScale = PanelTextPixels(io.DisplaySize.y) / ImGui::GetFont()->FontSize;
+    // whole pixels, or the rows' rounding makes the list longer as it scrolls and its end is never reached. The panel is
+    // about 640 pixels across at ImGui's own size: a narrow window has it smaller
+    float narrow = std::max(std::floor(PanelTextPixels(0) * io.DisplaySize.x / 640.0f), 6.0f);
+    io.FontGlobalScale = std::min(PanelTextPixels(io.DisplaySize.y), narrow) / ImGui::GetFont()->FontSize;
     io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;  // ReadController does it
     ImGui::GetStyle().Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.5f);
     UpdateCursor();
@@ -1112,15 +1161,16 @@ void Pad(int port, input::Pad& pad) {
     // the controller's own: a key the game puts on Start doesn't wait
     uint16_t open = pad.buttons & input::PolledButtons() & kOpenButtons;
     // the buttons that opened or closed the panel stay from the game until they are let go
-    if (IsOpen() || OpenHeld(open)) p.kept = true;
-    else if (!AnyHeld(pad)) p.kept = false;
-    if (p.kept) {
+    if (IsOpen() || OpenHeld(open)) {
+        p.kept = ~0u;
         p.waiting.clear();
         p.now = 0;
         p.shown = 0;
         pad = input::Pad{.connected = pad.connected};
         return;
     }
+    LeaveOutKept(p, pad);
+    open &= pad.buttons;
     pad.buttons = uint16_t((pad.buttons & ~open) | Late(p, open));
 }
 

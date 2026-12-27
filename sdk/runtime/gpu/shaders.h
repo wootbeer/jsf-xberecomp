@@ -15,6 +15,7 @@ struct TexInfo {
     uint8_t rect = 0;    // linear texture, coordinates in texels
     uint8_t shadow = 0;  // depth texture: 1 D24, 2 D16
     uint8_t flags = 0;   // kTexWide, kTexTarget; bits 0 and 1 are a backend extension's
+    uint8_t opaque = 0;  // a render target read in a format without alpha: 1, whatever the draws to it left there
 };
 enum : uint8_t {
     kTexWide = 4,    // an upscaled target shrunk or blurred by the pass: each tap averaged over console texels

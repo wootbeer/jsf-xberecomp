@@ -11,9 +11,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include <imgui.h>
+
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/capture.h"
+#include "gpu/render_hooks.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -89,6 +92,7 @@ constexpr float kFogTableLinear = 3.0f;
 
 constexpr float kShrinkBox = 3.0f;  // keeps the console glow chain's width and brightness
 constexpr float kBlurBox = 1.0f;    // a blur's taps are a console texel apart, their boxes meet
+constexpr float kBentBox = 2.0f;    // as wide as the console's filter: a bent picture is soft there, and torn when sharp
 
 void FillTexelConstants(int i, const TextureDesc& d, const StageInfo& stages, DrawConstants& c) {
     c.texsize[i][0] = float(d.width);
@@ -233,7 +237,9 @@ constexpr uint32_t kPointY = 4;
 
 // Upscaled, plain taps skip the host texels between them and small lights come out as several copies
 float TapBox(const State& s, int stage, const TargetBase& t, const TargetBase& rt, uint32_t guest_w) {
-    if (t.gw > rt.gw || t.gh > rt.gh) return kShrinkBox;
+    if (IsBent(s, stage) && t.gw < guest_w) return kBentBox;
+    // By area: a square texture the size of the frame can be a little higher than it, and not be shrunk
+    if (uint64_t(t.gw) * t.gh > uint64_t(rt.gw) * rt.gh) return kShrinkBox;
     bool same_size = t.gw == rt.gw && t.gh == rt.gh;
     if (!same_size || t.gw >= guest_w) return 0;
     // a blur reads its source through several stages, a copy through one
@@ -278,8 +284,49 @@ DXGI_FORMAT HostFormat(Host h) {
 // TexInfo::shadow of a depth texture
 uint8_t ShadowDepthKind(uint32_t format) { return format == kFmtD16 || format == kFmtLinD16 ? 2 : 1; }
 
-// bytes per row of a 32 bit surface in guest memory, rounded to 64
-uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
+// how guest memory holds the surface of a target, and what is there when that is new
+void NoteSurface(TargetBase& t, const Surface& s) {
+    TextureDesc d;
+    if (!Describe(s.header, d)) return;
+    d.data = mem::VirtualFromPhysical(s.data);  // the header may have moved on since the title set it
+    d.levels = 1;
+    d.cube = false;
+    bool same = d.data == t.guest.data && d.format == t.guest.format && d.pitch == t.guest.pitch &&
+                d.linear == t.guest.linear && d.width == t.guest.width && d.height == t.guest.height;
+    if (same) return;
+    uint32_t bytes = t.depth ? DepthTargetBytes(s, t.gw, t.gh) : LevelSize(d, 0);
+    bool moved = bytes != t.bytes || d.linear != t.guest.linear || d.pitch != t.guest.pitch;
+    t.guest = d;
+    // another view of the same memory: what was last seen there is no longer comparable
+    if (moved) {
+        t.bytes = bytes;
+        t.read.clear();
+        t.epoch = DirtyEpoch(d.data);
+        t.sig = MemSig(d.data, bytes);
+    }
+}
+
+// what the GPU drew into guest memory, false when the surface's format can't take it
+bool StoreTarget(const TextureDesc& d, const uint8_t* bgra, uint32_t row_pitch) {
+    if (StoreSurface(d, bgra, row_pitch)) return true;
+    LOG_FIRST(8, "gpu: a drawn surface at %08X has format %02X, not read back", d.data, d.format);
+    return false;
+}
+
+// Sync's pixels, w x h BGRA rows packed, into guest memory; t.read holds what the CPU finds there
+void FinishSync(TargetBase& t, std::vector<uint8_t>&& px) {
+    if (StoreTarget(t.guest, px.data(), t.gw * 4)) {
+        if (Format(t.guest.format).bits == 32) {
+            t.read = std::move(px);
+        } else {
+            LoadSurface(t.guest, t.read);
+        }
+    } else {
+        t.read.clear();
+    }
+    t.drawn = false;
+    t.sig = MemSig(t.data, t.bytes);
+}
 
 uint32_t DepthTargetBytes(const Surface& s, uint32_t gw, uint32_t gh) {
     return gw * gh * (Format((s.format >> 8) & 0xFF).bits == 16 ? 2 : 4);
@@ -324,13 +371,9 @@ uint64_t HashTexture(const TextureDesc& d) { return Hash(kernel::HostPtr(d.data)
 // MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
 bool Changed(const TargetBase& t) {
     if (t.drawn || t.read.empty()) return false;
-    uint32_t row = t.gw * 4;
-    uint32_t pitch = GuestPitch(t.gw);
-    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
-    for (uint32_t y = 0; y < t.gh; y++) {
-        if (std::memcmp(p + size_t(y) * pitch, &t.read[size_t(y) * row], row)) return true;
-    }
-    return false;
+    std::vector<uint8_t> now;
+    LoadSurface(t.guest, now);
+    return now != t.read;
 }
 
 // a lock alone proves nothing, reads lock too: only changed bytes mean the CPU wrote it
@@ -357,18 +400,14 @@ uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | 
 // the pixels the CPU changed since the last Sync, opaque, the rest 0; t.read takes them
 std::vector<uint8_t> LatchCpuChanges(TargetBase& t) {
     std::vector<uint8_t> px(t.read.size(), 0);
-    uint32_t guest_pitch = GuestPitch(t.gw);
-    const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
-    for (uint32_t y = 0; y < t.gh; y++) {
-        for (uint32_t x = 0; x < t.gw; x++) {
-            const uint8_t* c = guest + size_t(y) * guest_pitch + x * 4;
-            size_t i = (size_t(y) * t.gw + x) * 4;
-            if (!std::memcmp(c, &t.read[i], 4)) continue;
-            std::memcpy(&t.read[i], c, 4);
-            std::memcpy(&px[i], c, 3);
-            px[i + 3] = 255;
-        }
+    std::vector<uint8_t> now;
+    LoadSurface(t.guest, now);
+    for (size_t i = 0; i + 4 <= std::min(px.size(), now.size()); i += 4) {
+        if (!std::memcmp(&now[i], &t.read[i], 4)) continue;
+        std::memcpy(&px[i], &now[i], 3);
+        px[i + 3] = 255;
     }
+    t.read = std::move(now);
     return px;
 }
 
@@ -477,22 +516,17 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     return vkey;
 }
 
-namespace {
-
-std::string ConsoleVertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
-    if (sh.prog) {
-        std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode);
-        // without c-37 the positions are the console's own, half a pixel right and down of every other draw here
-        if (!ReadsViewportOffset(s.vs->program)) src = UnoffsetHlsl(std::move(src));
-        return sh.sprite ? SpriteSizeHlsl(std::move(src)) : src;
-    }
-    return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
+std::string ConsoleVertexHlsl(const std::vector<uint32_t>& program, const VertexInputs& in, const DrawShaders& sh) {
+    if (!sh.prog) return FixedVertexHlsl(in.regs, in.pretransformed, in.decode, sh.fk);
+    std::string src = VertexProgramHlsl(program, in.regs, in.decode);
+    // without c-37 the positions are the console's own, half a pixel right and down of every other draw here
+    if (!ReadsViewportOffset(program)) src = UnoffsetHlsl(std::move(src));
+    return sh.sprite ? SpriteSizeHlsl(std::move(src)) : src;
 }
 
-}  // namespace
-
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
-    std::string src = ConsoleVertexHlsl(s, a, sh);
+    static const std::vector<uint32_t> none;
+    std::string src = ConsoleVertexHlsl(sh.prog ? s.vs->program : none, {a.regs, a.decode, a.pretransformed}, sh);
     return sh.variant ? g_shader_hooks->Vertex(std::move(src), sh.variant) : src;
 }
 
@@ -1171,6 +1205,59 @@ bool FrameColour(float rows[12]) {
         rows[r * 4 + 3] = 1;
     }
     return true;
+}
+
+static RenderHooks::Split Split() { return g_render_hooks ? g_render_hooks->Shown() : RenderHooks::Split::No; }
+
+FrameViews ViewsOf(float w, float h) {
+    float aspect = g_shown_aspect, vw = std::min(w, h * aspect), vh = vw / aspect;
+    float x = (w - vw) / 2, y = (h - vh) / 2;
+    if (Split() == RenderHooks::Split::No) return {{{x, y, vw, vh, {0, 0, 1, 1}}}, 1};
+    return {{{x / 2, y, vw / 2, vh, {0, 0, 0.5f, 1}}, {(w + x) / 2, y, vw / 2, vh, {0.5f, 0, 0.5f, 1}}}, 2};
+}
+
+ImDrawData* PanelDraws() {
+    static ImDrawData both;  // the renderer's thread only
+    ImDrawData* once = ImGui::GetDrawData();
+    RenderHooks::Split split = Split();
+    if (split == RenderHooks::Split::No || !once) return once;
+    for (ImDrawList* l : both.CmdLists) IM_DELETE(l);
+    both.Clear();
+    both.Valid = true;
+    both.DisplayPos = once->DisplayPos;
+    both.DisplaySize = once->DisplaySize;
+    both.FramebufferScale = once->FramebufferScale;
+    both.OwnerViewport = once->OwnerViewport;
+    float high = split == RenderHooks::Split::HalvesInShape ? 0.5f : 1.0f;
+    ImVec2 from = once->DisplayPos, size = once->DisplaySize;
+    for (int eye = 0; eye < 2; eye++) {
+        auto x = [&](float v) { return from.x + (v - from.x + float(eye) * size.x) / 2; };
+        auto y = [&](float v) { return from.y + (v - from.y) * high + size.y * (1 - high) / 2; };
+        for (const ImDrawList* l : once->CmdLists) {
+            ImDrawList* o = l->CloneOutput();
+            for (ImDrawVert& v : o->VtxBuffer) v.pos = ImVec2(x(v.pos.x), y(v.pos.y));
+            // what goes past the panel's edges must not come out in the other eye
+            for (ImDrawCmd& c : o->CmdBuffer) {
+                ImVec4& r = c.ClipRect;
+                r = ImVec4(x(std::max(r.x, from.x)), y(std::max(r.y, from.y)), x(std::min(r.z, from.x + size.x)),
+                           y(std::min(r.w, from.y + size.y)));
+            }
+            both.CmdLists.push_back(o);
+            both.CmdListsCount++;
+            both.TotalIdxCount += o->IdxBuffer.Size;
+            both.TotalVtxCount += o->VtxBuffer.Size;
+        }
+    }
+    return &both;
+}
+
+void ToPanel(void* window, int& x, int& y) {
+    RenderHooks::Split split = Split();
+    RECT r;
+    if (split == RenderHooks::Split::No || !GetClientRect(static_cast<HWND>(window), &r)) return;
+    int half = int(r.right) / 2;
+    x = (x >= half ? x - half : x) * 2;
+    if (split == RenderHooks::Split::HalvesInShape) y = (y - int(r.bottom) / 4) * 2;
 }
 
 }  // namespace gpu

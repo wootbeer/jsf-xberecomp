@@ -362,13 +362,15 @@ public:
 
     // frame interpolation; there is one RenderHooks for all
     float ReplayRate() override { return between_.Rate(); }
-    void NumberDraw(uint32_t n) override { between_.NumberDraw(n); }
-    void EndDraw() override { between_.EndDraw(); }
+    void KeepDraw(uint32_t n, const gpu::State&) override { between_.NumberDraw(n); }
+    void DrawKept() override { between_.EndDraw(); }
+    void ReplayDraw(uint32_t n, gpu::State&) override { between_.NumberDraw(n); }
+    void DrawReplayed(gpu::State&) override { between_.EndDraw(); }
     void Constants(float (*vsc)[4], gpu::DrawConstants& c, const gpu::TargetBase*, uint32_t) override {
         between_.Constants(vsc, c);
     }
     bool FrameKept(const gpu::Surface&) override { return between_.FrameKept(); }
-    void BeginReplay(float t) override { between_.BeginReplay(t); }
+    void BeginReplay(float t, uint32_t eye) override { between_.BeginReplay(t, eye); }
     void EndReplay() override { between_.EndReplay(); }
     bool TargetKey(const gpu::Surface& s, bool depth, uint64_t& key) override {
         between_.TargetKey(s, depth, key);

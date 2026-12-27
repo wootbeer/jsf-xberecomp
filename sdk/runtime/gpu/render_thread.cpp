@@ -236,9 +236,11 @@ public:
         // the title records one frame while the one before it draws, on the GPU too: a GPU bound frame rate then paces
         // the game like a frame rate cap, and the frame times the game measures match the frames shown
         title_waits_ = true;
+        auto waits = Clock::now();
         Wait(last_present_, WaitFor::Frame, nullptr);
         uint64_t shown = presents_ ? shown_[(presents_ - 1) % shown_.size()].load() : 0;
         if (shown) inner_->WaitGpuFrame(shown - 1);
+        title_waited_ += Ns(waits);
         title_waits_ = false;
         presents_++;
         last_present_ = id;
@@ -625,7 +627,6 @@ private:
         State start;  // the state its first command found
         std::vector<Batch*> batches;
         Surface front;
-        float aspect = 4.0f / 3.0f;  // Cmd::f of its present
     };
 
     void Retire(Tape& t) {
@@ -639,8 +640,7 @@ private:
         Retire(played_);
     }
 
-    void PresentInner(const Surface& front, float aspect) {
-        g_shown_aspect = aspect;
+    void PresentInner(const Surface& front) {
         inner_->Present(front);
         inner_presents_++;
     }
@@ -654,30 +654,66 @@ private:
         if (c.a) capturing_ = 3;
         else if (capturing_) capturing_--;
         float rate = g_render_hooks ? g_render_hooks->ReplayRate() : 0;
-        if (capturing_ || g_capture) rate = 0;
-        bool kept = keep_ && rate > 0;
+        eyes_ = g_render_hooks ? g_render_hooks->Eyes() : 1;
+        if (capturing_ || g_capture) {
+            rate = 0;
+            eyes_ = 1;
+        }
+        std::chrono::nanoseconds waited(title_waited_.exchange(0));
+        bool holds = rate > 0 && g_render_hooks->Holds() != RenderHooks::Hold::No;
+        if (!holds && HeldOff(waited, rate > 0)) rate = 0;
+        bool keep = rate > 0 || eyes_ > 1, kept = keep_ && keep;
         if (kept) {
-            if (playing_ && !played_shown_) PresentInner(played_.front, played_.aspect);
+            if (playing_ && !played_shown_) ShowOwn();
             played_shown_ = false;
             Retire(played_);
             std::swap(tape_, played_);
             played_.front = c.s1;
-            played_.aspect = c.f;
+            g_shown_aspect = c.f;
             replays_ = g_render_hooks->FrameKept(c.s1);
-            Schedule(rate);
+            if (rate > 0) {
+                Schedule(rate);
+            } else {
+                ShowOwn();
+                playing_ = false;
+                frame_start_ = Clock::now();
+            }
         } else {
             StopKeeping();
+            g_shown_aspect = c.f;
             if (c.a) g_capture = true;
-            PresentInner(c.s1, c.f);
+            PresentInner(c.s1);
             if (c.a) g_capture = false;  // a renderer already capturing leaves it
             frame_start_ = Clock::now();
         }
         shown_[presents_done_++ % shown_.size()] = inner_presents_;
         other_ += Clock::now() - began;
-        if (rate <= 0) return;
+        if (!keep) return;
         keep_ = true;
         tape_.start = state_;
         draws_ = 0;
+    }
+
+    // Replays must not slow the title down: where it often has to wait for a frame to be drawn, there are none for a while,
+    // longer each time it comes to that again
+    bool HeldOff(Clock::duration waited, bool wanted) {
+        auto now = Clock::now();
+        if (!wanted) {
+            late_ = 0;
+            hold_ = kShortestHold;
+            held_until_ = {};
+            return false;
+        }
+        if (now < held_until_) return true;
+        if (held_until_ != Clock::time_point{} && now > held_until_ + 4 * hold_) hold_ = kShortestHold;
+        late_ += ((waited > kLate ? 1.0f : 0.0f) - late_) / 32;
+        if (late_ < 0.25f) return false;
+        LOGI("replays: the title waits for its drawing, none for %lld s",
+             (long long)std::chrono::duration_cast<std::chrono::seconds>(hold_).count());
+        late_ = 0;
+        held_until_ = now + hold_;
+        hold_ = std::min(hold_ * 2, kLongestHold);
+        return true;
     }
 
     // when the frame just kept plays: from about now on, for as long as the title's frames are apart. Both follow the
@@ -708,22 +744,19 @@ private:
 
     // shows the picture for the display's next time
     void Play() {
+        RenderHooks::Hold hold = g_render_hooks->Holds();
+        if (hold == RenderHooks::Hold::Now) return PlayHeld();
         double t = std::chrono::duration<double>(slot_ - frame_start_) / period_;
         auto began = Clock::now();
         if (!replays_ || t > 0.98) {
             // the title's own picture, up until its next frame
-            PresentInner(played_.front, played_.aspect);
-            playing_ = false;
+            if (hold == RenderHooks::Hold::No || !played_shown_) ShowOwn();
+            playing_ = hold != RenderHooks::Hold::No;  // goes on to see the hold begin
             played_shown_ = true;
         } else if (budget_ >= replay_cost_) {
-            g_render_hooks->BeginReplay(float(std::max(t, 0.0)));
-            Replay();
-            auto cost = Clock::now() - began;
+            Clock::duration cost = Show(float(std::max(t, 0.0)), slot_);
             budget_ -= cost;
             replay_cost_ += (std::min<Clock::duration>(cost, kLongestFrame) - replay_cost_) / 8;
-            while (Clock::now() < slot_) std::this_thread::yield();
-            PresentInner(played_.front, played_.aspect);
-            g_render_hooks->EndReplay();
             played_shown_ = true;
         }
         // times that have gone by are left out, and the title's own drawing gets as long as a replay took
@@ -733,7 +766,38 @@ private:
         other_ += Clock::now() - began;
     }
 
-    // the kept frame's draws and clears. What moves data to and from the title's memory was done the first time
+    // the title is stopped: this thread has nothing else to do
+    void PlayHeld() {
+        auto began = Clock::now();
+        Show(1, slot_);
+        slot_ = std::max(slot_ + step_, Clock::now());
+        other_ += Clock::now() - began;
+    }
+
+    // the kept frame at t, for each eye, on screen when it is time; what drawing it took
+    Clock::duration Show(float t, Clock::time_point when) {
+        auto began = Clock::now();
+        for (uint32_t eye = 0; eye < eyes_; eye++) {
+            g_render_hooks->BeginReplay(t, eye);
+            Replay();
+            if (eye + 1 == eyes_) break;
+            replay_state_.rt = played_.front;
+            inner_->Command(replay_state_, kCommandEyeDrawn, nullptr, 0);
+        }
+        auto cost = Clock::now() - began;
+        while (Clock::now() < when) std::this_thread::yield();
+        PresentInner(played_.front);
+        g_render_hooks->EndReplay();
+        return cost;
+    }
+
+    // the kept frame as the title made it, but for the eyes
+    void ShowOwn() {
+        if (eyes_ > 1) Show(1, {});
+        else PresentInner(played_.front);
+    }
+
+    // the kept frame's draws, clears and hooks' commands. What moves data to and from the title's memory was done the first time
     void Replay() {
         replay_state_ = played_.start;
         uint32_t draw = 0;
@@ -744,10 +808,13 @@ private:
                     ApplyState(replay_state_, *b, c);
                     replay_state_.simple[kMCountEnable >> 2] = 0;  // the visibility test under way is the title's
                 } else if (c.op == Op::Draw) {
-                    g_render_hooks->NumberDraw(draw++);
+                    g_render_hooks->ReplayDraw(draw++, replay_state_);
                     inner_->Draw(replay_state_, c.a, c.b, c.c, c.d ? data : nullptr);
+                    g_render_hooks->DrawReplayed(replay_state_);
                 } else if (c.op == Op::Clear) {
                     inner_->Clear(replay_state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d);
+                } else if (c.op == Op::Command) {
+                    inner_->Command(replay_state_, c.a, reinterpret_cast<const float*>(data), c.b);
                 }
             }
         }
@@ -768,10 +835,13 @@ private:
 
     void Execute(const Batch& b, const Cmd& c) {
         const uint8_t* data = b.bytes.data() + c.data;
-        if (c.op == Op::Draw && keep_) g_render_hooks->NumberDraw(draws_++);
         switch (c.op) {
             case Op::State: ApplyState(state_, b, c); break;
-            case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
+            case Op::Draw:
+                if (keep_) g_render_hooks->KeepDraw(draws_++, state_);
+                inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
+                if (keep_) g_render_hooks->DrawKept();
+                break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
             case Op::Present: PresentFrame(c); break;
@@ -822,6 +892,7 @@ private:
     // inner_'s presents once each of the title's last ones was done, 0 for none
     std::array<std::atomic<uint64_t>, 4> shown_{};
     std::atomic<bool> title_waits_{false};  // in Present, for the frame before to be done
+    std::atomic<uint64_t> title_waited_{0};  // ns, since the last one was
 
     // the render thread
     State state_;
@@ -829,6 +900,11 @@ private:
     static constexpr std::chrono::milliseconds kShortestFrame{8}, kLongestFrame{100}, kCushion{2}, kWakeEarly{2},
         kSpare{2};
     static constexpr size_t kTapeBatches = 4096;
+    static constexpr std::chrono::milliseconds kLate{2};
+    static constexpr Clock::duration kShortestHold = std::chrono::seconds(4), kLongestHold = std::chrono::seconds(64);
+    float late_ = 0;  // how much of the title's frames
+    Clock::duration hold_ = kShortestHold;
+    Clock::time_point held_until_{};
     bool keep_ = false;     // the frame under way goes to tape_
     bool playing_ = false;  // played_ has pictures left to show
     bool replays_ = false;  // and the hooks can make them
@@ -838,6 +914,7 @@ private:
     std::vector<Batch*> retired_;  // to be freed once no command of theirs runs
     State replay_state_;
     uint32_t draws_ = 0;
+    uint32_t eyes_ = 1;  // of the pictures shown
     Clock::time_point last_kept_, frame_start_, slot_;  // slot_: the display's next time
     std::chrono::duration<double> period_{1.0 / 60};
     Clock::duration step_{}, replay_cost_{};

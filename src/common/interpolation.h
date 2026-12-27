@@ -30,7 +30,7 @@ public:
     void Constants(float (*vsc)[4], gpu::DrawConstants& c);
     void EndDraw() { draw_ = -1; }
     bool FrameKept();
-    void BeginReplay(float t);
+    void BeginReplay(float t, uint32_t eye);
     void EndReplay() { replaying_ = false; }
     bool Replaying() const { return replaying_; }
     // a replay draws into targets of its own, and samples those it has drawn

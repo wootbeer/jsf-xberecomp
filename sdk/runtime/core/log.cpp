@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <mutex>
@@ -51,6 +52,41 @@ void Init(const std::string& dir, const std::string& prefix, bool append) {
 
 const std::string& Path() { return g_path; }
 
+static bool Digit(char c) { return c >= '0' && c <= '9'; }
+
+// the length of an IPv4 address at the start of s, 0 for something else
+static size_t AddressLength(const char* s) {
+    size_t n = 0;
+    for (int part = 0; part < 4; part++) {
+        if (part && s[n++] != '.') return 0;
+        int value = 0, digits = 0;
+        for (; Digit(s[n]) && digits < 4; n++, digits++) value = value * 10 + (s[n] - '0');
+        if (!digits || digits > 3 || value > 255) return 0;
+    }
+    return Digit(s[n]) || (s[n] == '.' && Digit(s[n + 1])) ? 0 : n;
+}
+
+std::string Private(std::string s) {
+    auto slash = [](char c) { return c == '\\' || c == '/'; };
+    for (size_t i = 0; i < s.size(); i++) {
+        if (slash(s[i])) {
+            for (const char* folder : {"users", "home"}) {
+                size_t n = std::strlen(folder), at = i + 1 + n;
+                if (_strnicmp(s.c_str() + i + 1, folder, n) || !slash(s.c_str()[at])) continue;
+                while (at < s.size() && slash(s[at])) at++;  // escaped ones are double
+                size_t end = at;
+                while (end < s.size() && !slash(s[end]) && !std::strchr("\"'\r\n", s[end])) end++;
+                s.replace(at, end - at, "...");
+                i = at + 2;
+                break;
+            }
+        } else if (Digit(s[i]) && (!i || (!Digit(s[i - 1]) && s[i - 1] != '.'))) {
+            if (size_t n = AddressLength(s.c_str() + i)) s.replace(i, n, "(address)");
+        }
+    }
+    return s;
+}
+
 void Write(Level lv, const char* fmt, ...) {
     // XBE_VERBOSE set: a release build writes Info and Warn lines too (bring-up without a debug build)
     static const bool verbose = std::getenv("XBE_VERBOSE") != nullptr;
@@ -60,13 +96,14 @@ void Write(Level lv, const char* fmt, ...) {
     va_start(ap, fmt);
     std::vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
+    const std::string text = Private(msg);
     double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
     static const char* names[] = {"debug", "info", "warn", "error", "info"};
     auto tid = std::hash<std::thread::id>()(std::this_thread::get_id()) & 0xFFFF;
     std::lock_guard<std::mutex> lock(g_mutex);
     char line[4300];
-    int n = kVerbose ? std::snprintf(line, sizeof(line), "[%9.3f] [%s] [t%04zx] %s\n", t, names[int(lv)], size_t(tid), msg)
-                     : std::snprintf(line, sizeof(line), "[%9.3f] %s%s\n", t, lv == Level::Error ? "error: " : "", msg);
+    int n = kVerbose ? std::snprintf(line, sizeof(line), "[%9.3f] [%s] [t%04zx] %s\n", t, names[int(lv)], size_t(tid), text.c_str())
+                     : std::snprintf(line, sizeof(line), "[%9.3f] %s%s\n", t, lv == Level::Error ? "error: " : "", text.c_str());
     n = std::min(n, int(sizeof(line)) - 1);
     if (g_file) {
         std::fwrite(line, 1, size_t(n), g_file);

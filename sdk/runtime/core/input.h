@@ -16,9 +16,10 @@ bool AnyController();  // one is connected
 bool PadConnected(int slot);  // controller slot 0-3
 // as XINPUT_GAMEPAD masks, the left stick's up and down as the dpad's; triggers and GameInfo::pad left out
 uint16_t HeldOnAnyController();
-// the controller the settings put on that port, then GameInfo::pad
+Pad Read(int port);  // the controller the settings put on that port, as it is
+// the same, then GameInfo::pad
 Pad Poll(int port);
-uint16_t PolledButtons();  // for GameInfo::pad: Pad::buttons as the controller had them, before the game's keys
+uint16_t PolledButtons();  // for GameInfo::pad: Pad::buttons of what it was given and has Read, before the game's keys
 void Rumble(int port, uint16_t left, uint16_t right);
 
 }  // namespace input

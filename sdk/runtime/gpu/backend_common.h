@@ -29,6 +29,8 @@
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 
+struct ImDrawData;
+
 namespace gpu {
 
 constexpr DXGI_FORMAT kBgra = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -249,7 +251,6 @@ void Color(uint32_t argb, float* o);
 uint32_t CmpFunc(uint32_t v);
 DXGI_FORMAT HostFormat(Host h);
 uint8_t ShadowDepthKind(uint32_t format);
-uint32_t GuestPitch(uint32_t width);
 uint32_t SimpleState(const State& s, uint32_t method);
 TexKind TextureKind(const TextureDesc& d);
 void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePalette& palette);
@@ -271,6 +272,9 @@ uint32_t DepthTargetBytes(const Surface& s, uint32_t gw, uint32_t gh);
 // a color surface with no memory (Data 0) but a format: the title draws depth only through it (a shadow map)
 bool NoColorMemory(const Surface& s, bool depth);
 bool Changed(const TargetBase& t);
+void NoteSurface(TargetBase& t, const Surface& s);
+bool StoreTarget(const TextureDesc& d, const uint8_t* bgra, uint32_t row_pitch);
+void FinishSync(TargetBase& t, std::vector<uint8_t>&& px);
 bool LatchCpuWrite(TargetBase& t);
 // LatchCpuWrite for the target a draw binds: skipped while it is the same one with no lock since
 bool LatchTargetWrite(WriteLatch& latch, TargetBase& t);
@@ -318,6 +322,14 @@ DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count);
 bool QuadsOneByOne(const State& s, uint32_t prim, uint32_t count);
 void EnsureProgramHash(const State& s);
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh);
+// what a vertex shader reads: Assembled's fields of these names
+struct VertexInputs {
+    uint16_t regs;
+    uint64_t decode;
+    bool pretransformed;
+};
+// program: the microcode when sh.prog
+std::string ConsoleVertexHlsl(const std::vector<uint32_t>& program, const VertexInputs& in, const DrawShaders& sh);
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string SpriteHlsl();
 void KeyBlend(const State& s, PsoKey& k);
@@ -413,5 +425,20 @@ private:
 bool HdrOn();  // any thread: what the last look up found
 // GameInfo::frame_colour or the colour blind setting as three float4 rows, w 1; false leaves rows as they were
 bool FrameColour(float rows[12]);
+
+// where the frame goes in a window of w x h: once, or once for each eye
+struct FrameView {
+    float x, y, w, h;
+    float uv[4];  // its part of the picture: left, top, width and height
+};
+struct FrameViews {
+    FrameView at[2];
+    uint32_t count;
+};
+FrameViews ViewsOf(float w, float h);
+// the panel's draws, of ImGui::Render, once for each eye when the frame is; until the next call
+ImDrawData* PanelDraws();
+// a place in the window to where it is on the panel
+void ToPanel(void* window, int& x, int& y);
 
 }  // namespace gpu

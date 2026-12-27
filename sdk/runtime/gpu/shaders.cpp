@@ -497,6 +497,8 @@ std::string UnflipSigns(const TexInfo& t, int i) {
     return F("t%d = unflip(t%d, float4(%u, %u, %u, %u));\n", i, i, sign >> 1 & 1, sign >> 2 & 1, sign >> 3 & 1, sign & 1);
 }
 
+std::string Opaque(const TexInfo& t, int i) { return t.opaque ? F("t%d.a = 1;\n", i) : std::string(); }
+
 const char* kPsSbyte = R"(
 // unorm to byte b, less lo under 128 or hi from 128, over d
 float3 sbyte(float3 u, float lo, float hi, float d) { float3 b = u * 255; return (b - (b >= 128 ? hi : lo)) / d; }
@@ -1068,6 +1070,7 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.programmable) {
         for (int i = 0; i < 4; i++) {
             body += TexFetch(k, i);
+            if (Fetches(k, i)) body += Opaque(k.tex[i], i);
             body += Hooks().Fetched(k.tex[i], i);
             if (Fetches(k, i)) body += UnflipSigns(k.tex[i], i);
         }
@@ -1121,6 +1124,7 @@ std::string PixelHlsl(const PixelKey& k) {
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);
+            body += Opaque(t, i);
             body += Hooks().Fetched(t, i);
             body += UnflipSigns(t, i);
             if ((k.cutout >> i) & 1) body += F("if (t%d.a > 0) t%d.rgb /= t%d.a;\n", i, i, i);

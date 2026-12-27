@@ -55,16 +55,19 @@ private:
 // one ear's filter: 31 taps, then the delay in samples
 class EarFilter {
 public:
-    static constexpr uint32_t kReach = 64;  // samples it reads back, the longest delay is 32
+    static constexpr uint32_t kReach = 80;  // samples it reads back, the longest delay is 32, 40 for the largest head
 
-    // a null row changes nothing
-    explicit EarFilter(const uint8_t* row) {
+    EarFilter() { taps_[kTaps - 1] = 1; }
+    // a null row changes nothing. size: a head that much larger, whose delays are longer and whose peaks and notches
+    // are as much lower
+    explicit EarFilter(const uint8_t* row, float size = 1) {
         if (!row) {
             taps_[kTaps - 1] = 1;
             return;
         }
         for (uint32_t k = 0; k < kTaps - 1; k++) taps_[kTaps - 1 - k] = Tap(row[k]);
         delay_ = std::min<uint32_t>(row[kTaps - 1], kReach - kTaps);
+        if (size != 1) Resize(size);
     }
 
     // latest: the newest of kReach samples
@@ -80,6 +83,22 @@ public:
     }
 
 private:
+    // the response read at another speed: band limited, as loud at the bottom
+    void Resize(float size) {
+        float from[kTaps];
+        std::copy_n(taps_, kTaps, from);
+        float band = std::min(1.0f, size);
+        for (uint32_t n = 0; n < kTaps; n++) {
+            float sum = 0;
+            for (uint32_t k = 0; k < kTaps - 1; k++) {
+                float x = 3.14159265f * band * (float(n) / size - float(k));
+                sum += from[kTaps - 1 - k] * (std::fabs(x) < 1e-4f ? 1 : std::sin(x) / x);
+            }
+            taps_[kTaps - 1 - n] = sum * band / size;
+        }
+        delay_ = std::min<uint32_t>(uint32_t(std::lround(float(delay_) * size)), kReach - kTaps);
+    }
+
     // a small float: sign, 3 bit exponent, 4 bit mantissa
     static float Tap(uint8_t bits) {
         int exponent = bits >> 4 & 7;

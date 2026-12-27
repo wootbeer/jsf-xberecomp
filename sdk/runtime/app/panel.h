@@ -19,6 +19,10 @@ void Pad(int port, input::Pad& pad);  // the game gets no buttons while the pane
 
 bool IsOpen();
 void Toggle();
+// what is held down now does not reach the game until it is let go; any thread
+void KeepHeld();
+void ShowTab(const char* title);  // opens it there
+void LeaveController(bool leave);  // the panel does nothing with a controller meanwhile: a tab waits for a button
 
 // the Xbox logo's black, green, lime and teal
 struct Colors {
@@ -37,7 +41,7 @@ struct Colors {
 void SetColors(const Colors& colors);
 const Colors& GetColors();
 
-// a page beside RECOMP SETTINGS
+// a page beside SETTINGS
 struct Tab {
     const char* title;
     void (*draw)();

@@ -14,6 +14,8 @@ void Init(const std::string& dir, const std::string& prefix, bool append = false
 void Write(Level lv, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void Flush();
 const std::string& Path();
+// text without what tells who someone is: the user's name in a folder's path, internet addresses. Logs are sent around
+std::string Private(std::string text);
 
 #ifdef NDEBUG
 inline constexpr bool kVerbose = false;

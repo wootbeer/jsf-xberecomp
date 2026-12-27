@@ -209,6 +209,15 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_TextureState_Sampler
 #define XDK_TextureState_Sampler 0u
 #endif
+// 1 where the library converts the reverb's line sizes from bytes to samples twice, so its loops and echoes decay as if the
+// lines were a quarter as long
+#ifndef XDK_Reverb_SizesTwice
+#define XDK_Reverb_SizesTwice 0u
+#endif
+// 1 where between a sound's min and max distance the rolloff factor scales the whole distance, not what is past the min
+#ifndef XDK_Rolloff_WholeDistance
+#define XDK_Rolloff_WholeDistance 0u
+#endif
 // 1 where DirectSound takes mix bins as a mask (XDK 3911), not a DSMIXBINS list
 #ifndef XDK_MixBins_Mask
 #define XDK_MixBins_Mask 0u

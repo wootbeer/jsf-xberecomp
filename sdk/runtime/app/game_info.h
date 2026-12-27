@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,9 @@ struct GameInfo {
     const wchar_t* missing;      // message when neither the game files nor a disc image are found
     std::vector<std::pair<const char*, const char*>> images;  // xbe file name, executable name
     std::vector<Option> options;
+    // the draws the title makes, see gpu/shader_list.h, and the guest address their offsets count from
+    std::span<const char* const> shader_list;
+    uint32_t (*shaders_at)();  // known once the image is in memory
     // the settings file's toml::table, for what options cannot hold
     void (*load)(const void* table);
     void (*save)(void* table);
@@ -64,6 +68,8 @@ struct GameInfo {
     PictureFont (*picture_font)();   // at boot: in place of font where the game keeps a picture, no letters for none
     // locked to the rate the title asks Direct3D for, with no MAX FRAME RATE setting: its speed isn't proven above it
     bool title_frame_rate;
+    bool own_counter;  // the game has a frame counter of its own, so FPS COUNTER is left out
+    bool own_players;  // the game says who plays with what, so INPUT DEVICES is left out and the ports stay as they are
     bool keyboard;  // the game's repo feeds it the keyboard and mouse, so INPUT DEVICES offers them
 };
 extern const GameInfo kGame;

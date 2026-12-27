@@ -19,6 +19,7 @@ struct FormatInfo {
 };
 
 const FormatInfo& Format(uint32_t xbox_format);
+bool WithoutAlpha(uint32_t xbox_format);  // a colour format that reads as alpha 1
 
 // a D3DPixelContainer decoded
 struct TextureDesc {
@@ -35,6 +36,8 @@ struct TextureDesc {
 bool Describe(uint32_t header, TextureDesc& out);
 // the texture bound to a stage, with the channels the stage reads as signed
 bool DescribeStage(const State& s, int stage, TextureDesc& out);
+// the stage is read at coordinates another one bends: bumpenvmap
+bool IsBent(const State& s, int stage);
 bool DescribeSurface(const Surface& s, TextureDesc& out);
 uint32_t LevelSize(const TextureDesc& d, uint32_t level);
 uint32_t LevelOffset(const TextureDesc& d, uint32_t level);
@@ -45,9 +48,19 @@ uint32_t TotalSize(const TextureDesc& d);
 void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint8_t* guest, const uint32_t* palette,
                  std::vector<uint8_t>& out, uint32_t& row_pitch);
 
+// the reverse for a color surface the GPU drew: w x h BGRA pixels into guest memory in the surface's own format, pitch
+// and order. A 16 bit surface keeps the top bits, as the console's GPU writes one. False, and nothing written, when
+// the format is no 16 or 32 bit color
+bool StoreSurface(const TextureDesc& d, const uint8_t* bgra, uint32_t row_pitch);
+// a color surface in guest memory as BGRA, rows packed, the reverse of StoreSurface
+void LoadSurface(const TextureDesc& d, std::vector<uint8_t>& bgra);
+
 uint32_t LinearColorFormat(uint32_t fmt);
 uint32_t LinearDepthFormat(uint32_t fmt);
 void SurfaceSize(const Surface& s, uint32_t& w, uint32_t& h);
+// the depth surface as the colour surface uses it: of a larger one, as the console allows, the part at its corner. A host
+// takes only one of the same size
+Surface DepthOf(const State& s);
 
 // CopyRects done in guest memory, false when the formats do not allow it
 bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points);

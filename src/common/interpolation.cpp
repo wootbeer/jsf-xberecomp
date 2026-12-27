@@ -457,7 +457,7 @@ bool Interpolator::Pair(Frame& now, const Frame& last) {
     return moved && !cut;
 }
 
-void Interpolator::BeginReplay(float t) {
+void Interpolator::BeginReplay(float t, uint32_t /*eye*/) {
     t_ = std::clamp(t, 0.0f, 1.0f);
     replaying_ = true;
     draw_ = -1;

@@ -37,6 +37,7 @@
 #include "gpu/capture.h"
 #include "gpu/render_hooks.h"
 #include "gpu/shader_builds.h"
+#include "gpu/shader_list.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
 #include "gpu/texturedumper.h"
@@ -282,6 +283,7 @@ public:
     Picture* ReadStencil(TargetBase& t) override;
     bool Redraw(const std::string& pixel_hlsl, Picture& out) override;
     bool ReadTexel(Picture& p, uint32_t x, uint32_t y, void* texel) override;
+    bool ReadPixels(Picture& p, std::vector<uint8_t>& out) override;
     bool RunPass(const PassInfo& p, Picture& out) override;
     bool RunPass(const PassInfo& p, TargetBase& out) override;
     void Capture(TargetBase& t, const char* tag, float mul) override;
@@ -396,6 +398,8 @@ private:
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     ID3D12PipelineState* EnsurePipeline(const PsoKey& k, bool wait);
     void PostPipeline(const PsoKey& k, uint64_t hash);
+    void BuildKeptPipelines();
+    void BuildPipeline(const PsoKey& k, uint64_t hash);
     void TakeBuiltPipelines();
     ComPtr<ID3D12PipelineState> CreatePipeline(const PsoKey& k);
     void FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
@@ -563,6 +567,7 @@ private:
     // async shaders: a draw whose pipeline is on the build threads is skipped until it is back
     std::unordered_set<uint64_t> building_;
     std::mutex built_lock_;
+    std::unordered_set<uint64_t> begun_;  // built or being built, under built_lock_
     std::vector<std::pair<uint64_t, ComPtr<ID3D12PipelineState>>> built_;  // under built_lock_
     std::atomic<bool> built_ready_{false};
     bool unfinished_ = false;  // this frame skipped a draw
@@ -634,6 +639,7 @@ private:
         uint64_t delivered = 0;
         uint32_t gw = 0;
         uint32_t gh = 0;
+        TextureDesc guest;
         uint32_t row_pitch = 0;
         uint32_t next = 0;
     };
@@ -675,6 +681,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     CreateHeaps();
     CreateBackBufferViews();
     if (!CreateRootSignature()) return false;
+    shaders_.Open(L"d3d12");
     CreateFrames();
     CreateGammaLut();
     {
@@ -687,6 +694,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     LoadSettings();
     Begin();
     if (hooks_) hooks_->Reset(*this);
+    BuildKeptPipelines();
     LOGI("d3d12: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
 }
@@ -1053,7 +1061,10 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     if (hooks_ && !hooks_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
     UpdateTargetUsed(slot.data);
-    if (slot.sized) return &slot.it->second;
+    if (slot.sized) {
+        NoteSurface(slot.it->second, s);
+        return &slot.it->second;
+    }
     if (slot.it != targets_.end()) ReleaseTarget(slot.it);
     Target t;
     t.depth = depth;
@@ -1064,10 +1075,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     // an empty pool drops the new resource with t
     if (!CreateTargetView(t)) return nullptr;
     t.data = slot.data;
-    t.bytes = GuestPitch(slot.gw) * slot.gh;
-    if (depth) t.bytes = DepthTargetBytes(s, slot.gw, slot.gh);
-    t.epoch = DirtyEpoch(slot.data);
-    t.sig = MemSig(slot.data, t.bytes);
+    NoteSurface(t, s);
     auto& ref = targets_[slot.key] = std::move(t);
     return &ref;
 }
@@ -1088,7 +1096,7 @@ void D3D12Backend::LatchDepthWrite(Target& t) {
 
 bool D3D12Backend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
-    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
+    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(DepthOf(s), true) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
@@ -1731,24 +1739,53 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, bool wait) {
     uint64_t h = Hash(&k, sizeof(k));
     auto it = psos_.find(h);
     if (it != psos_.end()) return it->second.Get();
-    if (app::Get().async_shaders && !wait && !cap_.file) {
+    if (app::Get().async_shaders && !g_draw_all && !wait && !cap_.file) {
         PostPipeline(k, h);
         return nullptr;
     }
     PerfScope perf_compile{g_perf.compile};
     g_perf.psos++;
+    shaders_.Store().AddPipeline(k);
     return (psos_[h] = CreatePipeline(k)).Get();
 }
 
 void D3D12Backend::PostPipeline(const PsoKey& k, uint64_t hash) {
     unfinished_ = true;
     if (!building_.insert(hash).second) return;
-    PostBuild([this, k, hash] {
-        ComPtr<ID3D12PipelineState> pso = CreatePipeline(k);
+    LOGI("a draw waits for its shaders");
+    shaders_.Store().AddPipeline(k);
+    PostBuild([this, k, hash] { BuildPipeline(k, hash); });
+}
+
+// the pipelines earlier runs drew with, then those the title is known for, before it asks for them
+void D3D12Backend::BuildKeptPipelines() {
+    auto start = std::chrono::steady_clock::now();
+    std::vector<PsoKey> kept = shaders_.Store().Pipelines(msaa_);
+    std::vector<ListedDraw> listed = ListedDraws(scale_, msaa_);
+    for (const PsoKey& k : kept)
+        PostBuild([this, k] { BuildPipeline(k, Hash(&k, sizeof(k))); }, true);
+    for (ListedDraw& d : listed) {
+        PostBuild([this, d = std::move(d)] {
+            PsoKey k = d.r.key;
+            k.vs = shaders_.Register(d.VertexHlsl(), "main", "vs_5_0");
+            k.ps = shaders_.Register(d.PixelHlsl(), "main", "ps_5_0");
+            BuildPipeline(k, Hash(&k, sizeof(k)));
+        }, true);
+    }
+    LogBuilt(kept.size() + listed.size(), start);
+}
+
+// on a build thread
+void D3D12Backend::BuildPipeline(const PsoKey& k, uint64_t hash) {
+    {
+        // a draw can ask for one the start is building
         std::lock_guard lock(built_lock_);
-        built_.emplace_back(hash, std::move(pso));
-        built_ready_ = true;
-    });
+        if (!begun_.insert(hash).second) return;
+    }
+    ComPtr<ID3D12PipelineState> pso = CreatePipeline(k);
+    std::lock_guard lock(built_lock_);
+    built_.emplace_back(hash, std::move(pso));
+    built_ready_ = true;
 }
 
 void D3D12Backend::TakeBuiltPipelines() {
@@ -1786,6 +1823,7 @@ ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const
     bool feedback = &t == draw_rt_;
     stages.rt[stage] = true;
     info.flags |= kTexTarget;
+    info.opaque = WithoutAlpha(d.format);
     if (!t.depth && LatchCpuWrite(t)) {
         Surface su;
         su.header = s.textures[size_t(stage)];
@@ -2711,6 +2749,16 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
             t->written = ++writes_;
         }
     }
+    if (!ds) return;
+    // the parts of the depth surface that smaller pictures use (DepthOf) are the same memory
+    uint64_t alt = 0;
+    if (hooks_) hooks_->TargetKey(s.zs, true, alt);
+    for (auto& [key, t] : targets_) {
+        if (&t == ds || !t.depth || t.data != ds->data) continue;
+        if (key != (SizedTargetKey(t.data, true, t.gw, t.gh) | alt)) continue;
+        ClearTarget(t, s, c, rs);
+        LatchDepthWrite(t);
+    }
 }
 
 // one Blit per rect: for formats that differ
@@ -2907,20 +2955,19 @@ void D3D12Backend::UploadGammaRamp() {
 }
 
 void D3D12Backend::BlitFrame(Pic& shown) {
-    float aspect = g_shown_aspect;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
-    D3D12_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
+    FrameViews views = ViewsOf(float(bb_w_), float(bb_h_));
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
-    cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
     binds_ = {};
     Transition(shown.res, *shown.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     float rows[12];
-    Blit(shown.res, shown.fmt, uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr});
+    BlitOptions o{.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr};
+    for (uint32_t i = 0; i < views.count; i++) {
+        const FrameView& v = views.at[i];
+        D3D12_VIEWPORT vp{v.x, v.y, v.w, v.h, 0, 1};
+        cl_->RSSetViewports(1, &vp);
+        Blit(shown.res, shown.fmt, v.uv, o);
+    }
 }
 
 void D3D12Backend::RenderUi() {
@@ -2932,7 +2979,7 @@ void D3D12Backend::RenderUi() {
     ImGui::Render();
     ID3D12DescriptorHeap* uh[] = {ui_heap_.Get()};
     cl_->SetDescriptorHeaps(1, uh);
-    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
+    ImGui_ImplDX12_RenderDrawData(PanelDraws(), cl_.Get());
 }
 
 void D3D12Backend::DrawFrame(Pic* shown, uint32_t bi) {
@@ -3076,7 +3123,7 @@ void D3D12Backend::Present(const Surface& front) {
     DeliverReports();
     // a frame missing draws is not shown, the last whole one stays up
     auto now = std::chrono::steady_clock::now();
-    bool hold = unfinished_ && now - shown_t_ < kHoldMax;
+    bool hold = unfinished_ && app::Get().hold_frames && now - shown_t_ < kHoldMax;
     unfinished_ = false;
     if (!hold) {
         bool vsync = app::Get().vsync;
@@ -3178,13 +3225,7 @@ void D3D12Backend::Sync(uint32_t data, uint32_t) {
     if (!src.res) return;
     std::vector<uint8_t> px;
     if (!ReadBack(src.res, t.gw, t.gh, px)) return;
-    // color targets are 32 bit linear in guest memory, the pitch rounds to 64 bytes
-    uint32_t pitch = GuestPitch(t.gw);
-    uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
-    for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
-    t.read = std::move(px);
-    t.drawn = false;
-    t.sig = MemSig(t.data, t.bytes);
+    FinishSync(t, std::move(px));
 }
 
 // A NOOVERWRITE lock: the console reads whatever the GPU has finished, so a surface locked every frame gets the newest
@@ -3222,9 +3263,7 @@ bool D3D12Backend::DeliverLate(uint32_t data) {
         // the last row is not padded to the pitch: a range to the end of the pitch fails to map
         D3D12_RANGE rr{0, size_t(l.row_pitch) * (l.gh - 1) + l.gw * 4};
         if (FAILED(l.rb[best]->Map(0, &rr, reinterpret_cast<void**>(&p)))) return false;
-        uint32_t pitch = GuestPitch(l.gw);
-        uint8_t* dst = static_cast<uint8_t*>(kernel::HostPtr(data));
-        for (uint32_t y = 0; y < l.gh; y++) std::memcpy(dst + size_t(y) * pitch, p + size_t(y) * l.row_pitch, l.gw * 4);
+        StoreTarget(l.guest, p, l.row_pitch);
         D3D12_RANGE none{0, 0};
         l.rb[best]->Unmap(0, &none);
         l.delivered = l.fence[best];
@@ -3296,6 +3335,7 @@ void D3D12Backend::RecordLate(uint32_t data) {
         if (diag::Perf()) LOG_FIRST(16, "perf: late %08X ring reset, %ux%u -> %ux%u", data, l.gw, l.gh, t.gw, t.gh);
         ResetLate(l, t);
     }
+    l.guest = t.guest;
     // a copy for a later lock, unless the GPU is a whole ring behind
     uint32_t slot = l.next;
     if (l.fence[slot] > fence_->GetCompletedValue()) return;
@@ -3334,6 +3374,13 @@ ComPtr<ID3D12Resource> D3D12Backend::Shrink(ID3D12Resource* src, D3D12_RESOURCE_
 }
 
 // a BGRA copy source to the CPU, rows packed; waits for the GPU
+bool D3D12Backend::ReadPixels(Picture& picture, std::vector<uint8_t>& out) {
+    Pic& p = static_cast<Pic&>(picture);
+    if (!p.own || p.fmt != kBgra) return false;
+    Transition(p.res, *p.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    return ReadBack(p.res, p.w, p.h, out);
+}
+
 bool D3D12Backend::ReadBack(ID3D12Resource* res, uint32_t w, uint32_t h, std::vector<uint8_t>& out) {
     D3D12_RESOURCE_DESC rd = res->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;

@@ -54,6 +54,9 @@ struct PassInfo {
 };
 constexpr size_t kPassBytes = 256;
 
+// Command's id, with no values: a replay for an eye but the last is drawn, into the state's render target
+constexpr uint32_t kCommandEyeDrawn = 0xFFFFFFFF;
+
 // by the source's text, which a game may build as it runs
 inline uint64_t PassSourceHash(const PassInfo& p) {
     uint64_t h = Hash(p.hlsl, std::strlen(p.hlsl));
@@ -98,6 +101,8 @@ public:
     virtual bool Redraw(const std::string& pixel_hlsl, Picture& out) = 0;
     // starts reading one texel of a MakePicture picture; true when texel got one asked for some frames before
     virtual bool ReadTexel(Picture& p, uint32_t x, uint32_t y, void* texel) = 0;
+    // the whole of a B8G8R8A8 MakePicture picture, four bytes a pixel; waits for the GPU
+    virtual bool ReadPixels(Picture& p, std::vector<uint8_t>& out) = 0;
     virtual void Capture(TargetBase& t, const char* tag, float mul) = 0;  // F3: saves t as NNNN_tag_data
     virtual float Scale() const = 0;                                      // render scale
     virtual void GuestSize(uint32_t& w, uint32_t& h) const = 0;           // the title's back buffer
@@ -150,25 +155,41 @@ public:
     virtual void Command(RenderContext&, const State&, uint32_t /*id*/, const float* /*p*/, uint32_t /*n*/) {}
     // at present, the picture to show in place of the target; null shows the target
     virtual Picture* Frame(RenderContext&, TargetBase&) { return nullptr; }
+    // whether that picture is one for each eye, side by side: each has its half of the window then, and the panel is in
+    // both. Any thread
+    enum class Split : uint8_t { No, Halves, HalvesInShape };  // the last: at half the height too, about the middle
+    virtual Split Shown() const { return Split::No; }
 
     // Pictures between the title's frames. While ReplayRate gives a rate, each frame's commands are kept once they have
     // run, and that many times a second the last whole frame is drawn again and shown, its draws changed by the hooks.
-    // The frame after it may be half drawn then: TargetKey and Sample must give the replay targets of its own
+    // The frame after it may be half drawn then: TargetKey and Sample must give the replay targets of its own, and
+    // Command must not touch what the title's draws go by
 
     // at each of the title's presents, before anything of its frame is shown: pictures a second, 0 shows the title's own
     virtual float ReplayRate() { return 0; }
-    // in kept frames and in replays: the draw that follows is number n of its frame
-    virtual void NumberDraw(uint32_t /*n*/) {}
+    // around draw n of a frame that is kept. The vertices are the title's to change afterwards: Geometry has to copy them
+    virtual void KeepDraw(uint32_t /*n*/, const State&) {}
+    virtual void DrawKept() {}
     // a frame has been kept, front its picture; false shows it as it is
     virtual bool FrameKept(const Surface& /*front*/) { return false; }
-    // t: the time to show, 0 at the frame before the kept one, 1 at the kept one. Up to EndReplay every call is for it
-    virtual void BeginReplay(float /*t*/) {}
+    // More than one: every frame is kept, and every picture is a replay, drawn once for each eye before it is shown. When
+    // ReplayRate is 0, one for each of the title's frames, at t = 1
+    virtual uint32_t Eyes() { return 1; }
+    // t: the time to show, 0 at the frame before the kept one, 1 at the kept one. Up to EndReplay every call is for it;
+    // the next eye's BeginReplay comes before that
+    virtual void BeginReplay(float /*t*/, uint32_t /*eye*/) {}
+    // around draw n of the kept frame: the state may be changed for it, and has to be put back
+    virtual void ReplayDraw(uint32_t /*n*/, State&) {}
+    virtual void DrawReplayed(State&) {}
     virtual void EndReplay() {}
+    // Soon: every frame is kept, whatever it costs. Now: the title is stopped, and the last kept frame is drawn again and
+    // again, always at t = 1, until it isn't
+    enum class Hold : uint8_t { No, Soon, Now };
+    virtual Hold Holds() { return Hold::No; }
 
     // on the title's thread, as it calls Direct3D
 
-    // before every TitleDraw, what the call draws: count vertices from start on, or count 16 bit indices, which add to
-    // State::base_vertex. For vertices given in the call, start is 0
+    // before each TitleDraw, the call: start and count in vertices, or in the title's 16 bit indices when it gives some
     virtual void TitleCall(uint32_t /*prim*/, uint32_t /*start*/, uint32_t /*count*/, const uint8_t* /*indices*/) {}
     // a draw may change the state, gpu::MarkSimple for its simple ones, and vertices the title gave in the call (null
     // for vertex buffers, stride bytes apiece); false leaves the draw out
@@ -176,7 +197,9 @@ public:
     // after every TitleDraw, to put the state back
     virtual void TitleDrawn(State&) {}
     // the rects a clear covers, count D3DRECTs or the viewport when null, and count with them
-    virtual const uint8_t* TitleClear(const State&, uint32_t& /*count*/, const uint8_t* rects) { return rects; }
+    virtual const uint8_t* TitleClear(const State&, uint32_t& /*count*/, const uint8_t* rects, uint32_t& /*color*/) {
+        return rects;
+    }
 };
 
 inline std::unique_ptr<RenderHooks> g_render_hooks;

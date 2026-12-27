@@ -139,6 +139,7 @@ struct VertexShader {
     };
     std::array<Input, 16> inputs{};
     std::array<uint32_t, 16> stream_stride{};  // bytes consumed per stream by the declaration
+    bool pretransformed = false;  // immediate mode vertices of an FVF with position XYZRHW
     std::vector<std::pair<uint32_t, std::array<float, 4>>> constants;  // D3DVSD_CONST tokens
 };
 
@@ -155,6 +156,7 @@ struct Viewport {
 struct Surface {
     uint32_t header = 0;  // guest D3DSurface
     uint32_t data = 0, format = 0, size = 0;
+    uint32_t w = 0, h = 0;  // the part of it in use, 0 all: DepthOf
 };
 
 // vertex registers as the library's start leaves them: 0 0 0 1, colours 3 and 7 white, speculars 4 and 8 zero
@@ -198,6 +200,8 @@ struct State {
     uint32_t reads_viewport_matrix = 0;  // the title's programs use GetProjectionViewportMatrix
     // each register's last immediate value, read by draws whose streams leave the register out
     std::array<std::array<float, 4>, 16> attr = UnsetAttributes();
+    // for the hooks alone: what TitleDraw has to say of the draw to those on the render thread
+    std::array<uint32_t, 24> note{};
 };
 
 }  // namespace gpu

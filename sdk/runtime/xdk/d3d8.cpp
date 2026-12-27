@@ -481,6 +481,9 @@ void VerticalBlank(X86Context& ctx) {
     for (;;) {
         next = std::max(next + std::chrono::microseconds(16667), clock::now());
         std::this_thread::sleep_until(next);
+        // a title's sound library counts blanks: with these going on while the sound is held, it takes its stream for
+        // stuck after a few seconds and stops it for good
+        if (GuestTimeHeld()) continue;
         uint32_t count = Dev(XDK_CDevice_VBlankCount) + 1, swaps = Dev(kDevSwapCount);
         SetDev(XDK_CDevice_VBlankCount, count);
         ObjectRef event = FromPointer(kDevice + XDK_CDevice_VBlankEvent);
@@ -1008,8 +1011,9 @@ HLE_STDCALL(D3DDevice_Clear, 6) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t count = a[0];
     const uint8_t* rects = count && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
-    if (gpu::g_render_hooks) rects = gpu::g_render_hooks->TitleClear(g_state, count, rects);
-    if (g_backend) g_backend->Clear(g_state, count, rects, a[2], a[3], ArgF(a, 4), a[5]);
+    uint32_t color = a[3];
+    if (gpu::g_render_hooks) rects = gpu::g_render_hooks->TitleClear(g_state, count, rects, color);
+    if (g_backend) g_backend->Clear(g_state, count, rects, a[2], color, ArgF(a, 4), a[5]);
     return 0;
 }
 
@@ -1903,12 +1907,13 @@ void EndPrimitive() {
         if (gpu::g_calls) gpu::g_calls.Add("immediate draw prim %u left out, no vertices", prim);
         return;
     }
-    if (!(handle & 1) && (handle & 0xE) == 4) LOG_FIRST(1, "d3d: pretransformed immediate mode vertices are not supported");
+    bool screen = !(handle & 1) && (handle & 0xE) == 4;
     auto bound = g_state.vs, from = handle & 1 ? bound : nullptr;
-    Made& m = made[{from.get(), g_im_mask}];
+    Made& m = made[{from.get(), g_im_mask | uint32_t(screen) << 16}];
     if (!m.vs) {
         m.from = from;
         m.vs = std::make_shared<gpu::VertexShader>();
+        m.vs->pretransformed = screen;
         if (from) {
             m.vs->program = from->program;
             m.vs->program_type = from->program_type;
