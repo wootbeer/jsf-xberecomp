@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -16,9 +17,27 @@
 // and HUD draws are put between where they were a frame before and where they are. The screen is up to a frame later.
 namespace interpolation {
 
-extern bool g_on;  // setting
+using Matrix = std::array<double, 16>;  // for column vectors
+Matrix Mul(const Matrix& a, const Matrix& b);
+bool Inverse(const Matrix& m, Matrix& out);
 
-void Init();  // the F10 row
+// the horizontal scale of the viewport constants a vertex program ends with, where its wide view is (widescreen.cpp)
+float Narrowed(const gpu::State& s);
+
+// State::note's first word, from the title's thread: what a draw is of
+enum Part : uint32_t {
+    kOther,
+    kScene,   // the 3D before the HUD, in perspective
+    kMarker,  // a HUD piece over a target in the 3D
+};
+
+// a scene draw's camera, as this picture is seen: clip = seen * world, the wide view's shape in it
+struct Sight {
+    Matrix seen;
+    Matrix step;  // a step of the game before, for a replay with one
+    bool stepped = false;
+    std::array<float, 3> eye, forward;
+};
 
 // all of it on the render thread
 class Interpolator {
@@ -33,17 +52,22 @@ public:
     void BeginReplay(float t, uint32_t eye);
     void EndReplay() { replaying_ = false; }
     bool Replaying() const { return replaying_; }
+    uint32_t Eye() const { return replaying_ ? eye_ : 0; }  // 0 left, or the only one
+    // between Geometry and Constants. False when depth can't be turned back into distances with it
+    bool See(const gpu::State& s, Sight& out) const;
+    // it is where it was in the world a frame before. Asked once for each of the title's draws in the scene
+    bool Still(const gpu::State& s);
     // a replay draws into targets of its own, and samples those it has drawn
     void TargetKey(const gpu::Surface& s, bool depth, uint64_t& key);
     void Sample(uint32_t data, bool depth, uint64_t& key) const;
 
 private:
     using Rows = std::array<float, 16>;     // clip = rows * (x, y, z, 1), as both kinds of vertex shader have them
-    using Matrix = std::array<double, 16>;  // the same way round
 
     // a view and a projection. Fixed function ones have the viewport in them
     struct Camera {
         Matrix m, inverse;
+        Matrix plain;  // without the viewport
         std::array<float, 3> forward;
         bool perspective, invertible;
         uint32_t draws = 0;
@@ -62,6 +86,9 @@ private:
         gpu::Assembled geometry;  // no vectors; the pointers are into Frame::memory
         bool converted = false;
         bool program = false;
+        bool still = false;
+        uint32_t part = kOther;
+        float narrowed = 1;  // by a program's end, after its rows
         int32_t object = -1;
     };
     struct Link {
@@ -96,7 +123,10 @@ private:
     };
 
     static void CopyLayout(const gpu::Assembled& from, gpu::Assembled& to);
+    static uint64_t CameraKey(const gpu::State& s, bool program, std::array<float, 16>& port);
     int32_t FindCamera(const gpu::State& s, bool program);
+    void MoveEye(const Draw& d, float* rows) const;
+    void FindFocus();
     void AddObject(Draw& d, const Rows& rows);
     bool Pair(Frame& now, const Frame& last);
 
@@ -115,6 +145,13 @@ private:
     Matrix world_{};
     Rows rows_{};
     bool blend_ = false;
+    uint32_t part_ = kOther;
+    // where the title's scene draws are in the world, in this frame and, by x, in the one before
+    std::vector<std::array<float, 12>> places_, places_before_;
+    // 3D
+    uint32_t eye_ = 0;
+    float focus_ = 0;  // how far what is about the middle is, eased
+    std::chrono::steady_clock::time_point focused_{};
     std::unordered_set<uint64_t> drawn_;  // targets this replay drew into
     uint32_t logged_ = 0;
 };

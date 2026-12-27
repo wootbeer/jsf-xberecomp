@@ -6,11 +6,8 @@
 // much narrower. widescreen.cpp changes the draws, src/game/widescreen_hooks.cpp what the game works out itself.
 namespace widescreen {
 
-enum Aspect : uint32_t { kAuto, k4x3, k16x9, k21x9, kAspects };
-
-// settings
-extern uint32_t g_aspect;
-extern bool g_hud_edges;  // the corner panels against the wide screen's sides
+// Options::aspect: the screen's own shape or one of these, kWindow the window's as it is dragged. 4:3 at the least
+enum Aspect : uint32_t { kAuto, k4x3, k16x9, k21x9, k16x10, k32x9, kWindow };
 
 void Init();          // GameInfo::init
 float FrameAspect();  // GameInfo::frame_aspect, on the title's thread as it presents a frame
@@ -18,6 +15,8 @@ float FrameAspect();  // GameInfo::frame_aspect, on the title's thread as it pre
 // from the game's hooks, on its own threads
 
 float Squeeze();  // how much narrower a 4:3 picture's x is in the wide frame, 1 while 4:3 is shown
+bool InPlay();    // the last frame was of play, not a menu, movie or loading screen
+void EndScene();  // before a Swap: nothing more is drawn
 void EndFrame();  // after a Swap
 // a scene node was given a place
 void NodePlaced(uint32_t node, float x, float y, float z);

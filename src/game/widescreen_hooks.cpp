@@ -2,7 +2,11 @@
 #include <cmath>
 #include <cstring>
 
+#include "common/controls.h"
+#include "common/meter.h"
+#include "common/saves.h"
 #include "common/widescreen.h"
+#include "game/cheats.h"
 #include "xdk/hle.h"
 
 namespace {
@@ -28,6 +32,14 @@ bool Pointer(uint32_t p) { return p >= 0x00010000u && p < 0x08000000u && !(p & 3
 
 constexpr uint32_t kSwapCount = SYM(D3D_Device) + 0x2AC4;  // CDevice_SwapCount in the 4361 layout
 
+// a frame of the game's or a movie's was shown
+void EndFrame() {
+    widescreen::EndFrame();
+    controls::Frame();
+    meter::Step();
+    saves::Step();
+}
+
 }  // namespace
 
 // The two functions that call D3DDevice_Swap: the engine's end of frame and Bink's
@@ -35,14 +47,23 @@ X86_EXTERN_FUNC(__imp__sub_00020638);
 X86_FUNC(sub_00020638) {
     uint32_t swaps = R32(kSwapCount);
     __imp__sub_00020638(ctx, base);
-    if (R32(kSwapCount) != swaps) widescreen::EndFrame();
+    if (R32(kSwapCount) == swaps) return;
+    EndFrame();
+    cheats::Step(ctx);
+}
+
+// The engine's last call before that Swap (ret 4): what it draws is over the picture
+X86_EXTERN_FUNC(__imp__sub_0002045D);
+X86_FUNC(sub_0002045D) {
+    __imp__sub_0002045D(ctx, base);
+    widescreen::EndScene();
 }
 
 X86_EXTERN_FUNC(__imp__sub_00189577);
 X86_FUNC(sub_00189577) {
     uint32_t swaps = R32(kSwapCount);
     __imp__sub_00189577(ctx, base);
-    if (R32(kSwapCount) != swaps) widescreen::EndFrame();
+    if (R32(kSwapCount) != swaps) EndFrame();
 }
 
 // The view frustum from a perspective camera (thiscall, the frustum in ecx, the camera on the stack). The side planes
@@ -86,7 +107,7 @@ X86_FUNC(sub_00121A12) {
     uint32_t ret = R32(ctx.esp), arg = R32(ctx.esp + 4), marker = ctx.ecx;
     bool behind = ret == 0x00122227u && arg == 1;
     float k = widescreen::Squeeze();
-    if (k < 1 && marker && (behind || (ret == 0x00122395u && arg == 0))) {
+    if (marker && (behind || (ret == 0x00122395u && arg == 0))) {
         widescreen::MarkerSeen(marker);
         uint32_t frame = ctx.esp + 0x84, cam = ctx.edi;
         int32_t w = int32_t(R32(cam + 8)), h = int32_t(R32(cam + 12));
@@ -101,7 +122,7 @@ X86_FUNC(sub_00121A12) {
             if (!std::isfinite(r)) r = 0;
             uint32_t arrow = R32(marker + 0x80);
             bool outside = behind || x - r < 0 || x + r > float(w) || y - r < 0 || y + r > float(h);
-            if (outside && Pointer(arrow)) widescreen::ArrowSeen(arrow);
+            if (k < 1 && outside && Pointer(arrow)) widescreen::ArrowSeen(arrow);
         }
     }
     __imp__sub_00121A12(ctx, base);

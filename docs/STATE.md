@@ -41,6 +41,12 @@
      more a frame read a copy, so its locks wait for nothing. A copy in the
      ring of DrawVerticesUP never lies across its two halves (upstream bug:
      its start could be written again too early).
+  11. Concept of Love's `toolkit/sdk` merged (same upstream): shaders and
+     pipelines kept between runs, spatial sound and 7.1 (AUDIO MODE), two
+     eyes, passes of a game's own (RunPass), sound level and mix hooks,
+     panel tabs.
+  12. `runtime/xdk/dsound.cpp`: a stream's creator is given to the level hook
+     too, not a buffer's alone.
 
 ## Loading and menu speed (not yet run on Windows)
 
@@ -59,7 +65,8 @@
   test, and the end of the frame. The frame stays 640x480 and is shown
   wide: 3D gets a wider view, HUD pieces are narrowed about the middle (or
   the screen's sides), full-width 2D stretches, menus and movies are 4:3.
-- F10: ASPECT RATIO (automatic, 4:3, 16:9, 21:9), HUD POSITION.
+- F10: ASPECT RATIO (automatic, fixed shapes, or the window's), FIELD OF
+  VIEW, HUD, HUD SIZE, HUD PANELS AT.
 - What a frame is (play, a screen over play, a menu) is known from the one
   before. A screen that opens over play is also known within its first frame,
   once its panel is drawn (the pause buttons jumped to the sides for a frame).
@@ -80,6 +87,31 @@
   pacing at 120 to 240, and that the game keeps 60 when replays are too slow
   (they get only the render thread's free time). F3 captures turn it off.
 
+## From Concept of Love (written and checked on Linux, not yet run on Windows)
+
+All off, or as the original, at first; F10. `src/common/options.h` has them.
+
+- Picture (`picture.cpp` calls the rest): FXAA and SMAA, sharpening, colours,
+  bloom (`look.cpp`); occlusion, motion blur, temporal smoothing
+  (`scene.cpp`), run where the 3D ends and the HUD begins. The log's
+  widescreen lines say how often the 3D ended and how many 3D draws came
+  after: many "draws after" would mean the end is found too early.
+- 3D (`stereo.cpp`, `Interpolator::MoveEye`): the screen is at the nearest
+  moving thing about the middle. Pretransformed 2D (glows) stays flat.
+- `src/game/view.cpp`: field of view and draw distance, at the engine's
+  camera setup (0x27113), for large views only.
+- `src/game/cheats.cpp`: the ships are the engine's objects `_player` and
+  `_player2`; NO DAMAGE is its script line, WEAPONS its RechargeWeapons. ALL
+  MISSIONS answers the mission list's scripts alone, never the save; with it
+  "next mission" is the last one.
+- SKIP LOGOS: state 2 to 3 of 0x6FC42, as a press on the controller.
+- Volumes by what made the sound (`sound.cpp`): streams at 0x187280's four
+  calls, Bink's buffer, the rest effects.
+- Controls, screenshots (F2), save backups, Add to Steam, `tools/package.py`.
+- Not brought over: LOD distance (JSF's SetBaseLODMultiplier stores a value
+  whose reader was not found), and what the owner left out: sun shafts, photo
+  mode, music, mods, netplay and the like.
+
 ## What works (checked on Linux, in a cloud session)
 
 - `xbe_symbols` and `xbe_recomp` build and run; 21,118 functions, 2.2 s; the
@@ -88,32 +120,15 @@
 
 ## Runs on Windows (owner)
 
-- 1-7: built; layout, then missing indirect functions ([functions]), then
-  the vertical blank, filled one per run; release logs were empty.
-- 8-10: device, movies, attract demo; crashes from the 2048x1024 D16 shadow
-  map sized at 4 bytes a texel, and its Data 0 color surface becoming a
-  target over the game's memory (changes 5, 6). First picture.
-- 11-12: every draw had color write mask 0: D3D_InitDefaultState (0x22CE80)
-  was unmapped. Mapped.
-- 13: menus and HUD draw. The mission's world goes missing as draws, not as
-  pixels (85 a frame, then the HUD's 36-42); a title-screen capture lacked
-  its background tiles. The CRT's x87 math branches on a flag its helper
-  (0x207971) returns, not carried across ret: cos, sin, sqrt, tan, log,
-  log10 mapped to host math.
-- 14: upstream 5634254, plus crt_pow, stream GetStatus,
-  SetVertexShaderConstant, GetBackBuffer, GetDepthStencilSurface, IsBusy
-  and the HRTF tables. **Playable**: backgrounds, attract demo, missions and
-  sound effects right (owner); seven minutes, 60 fps in play, clean exit. Not known which of this and the CRT math fixed the world.
-  XInputGetCapabilities (0x280984) is a false match: left at 0.
+Playable since run 14: menus, attract demo, missions, sound (`docs/archive/bring-up.md`).
 
 ## To do, in order
 
 1. Owner: play on through the campaign; F3 captures (which now also list
    skipped draws and why) at anything wrong, F4 captures sound.
 2. Send our `sdk/` changes upstream; drop the bring-up log lines (change 2).
-3. Owner: loading and menu speed, the pause menu; then frame interpolation.
-   Choose what to bring over from Concept of Love (its `toolkit/` is on the
-   same upstream commit).
+3. Owner: loading and menu speed, the pause menu, frame interpolation, then
+   the options from Concept of Love, one at a time.
 4. Other systems: decide whether the port is worth it against jsfrecomp.
 5. Effects 2 to 5 of the DSP image are not reproduced (log); listen for it.
    Symbols still 0 are networking, or not called by the game.

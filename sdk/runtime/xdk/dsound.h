@@ -28,7 +28,7 @@ using MixHook = void (*)(float* bins, uint32_t frames);
 // effects image
 void SetMixHook(MixHook hook, bool effects = false);
 
-// how loud a buffer plays, 0 to 1, asked each block on the output thread: creator is the guest address its creation
+// how loud a buffer or a stream plays, 0 to 1, asked each block on the output thread: creator is the guest address its creation
 // returned to. From GameInfo::init
 using LevelHook = float (*)(uint32_t creator);
 void SetLevelHook(LevelHook hook);

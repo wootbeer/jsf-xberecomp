@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstring>
 
+#include "common/options.h"
+#include "game/cheats.h"
 #include "xdk/hle.h"
 
 // The loading bar (thiscall, how much is loaded, 0 to 1, on the stack): sets it and draws a frame, at every hundredth
@@ -13,6 +15,7 @@ X86_FUNC(sub_00074E32) {
     using Clock = std::chrono::steady_clock;
     constexpr auto kApart = std::chrono::milliseconds(50);
     static Clock::time_point last;  // the title loads on one thread
+    cheats::Loading();
     uint32_t bits = kernel::R32(ctx.esp + 4);
     float loaded;
     std::memcpy(&loaded, &bits, 4);
@@ -22,4 +25,13 @@ X86_FUNC(sub_00074E32) {
     }
     __imp__sub_00074E32(ctx, base);
     last = Clock::now();
+}
+
+// The front end's state machine (thiscall, the state at +0x8C, ret 8). In state 2 the logo movies play, and a press on
+// the controller makes that 3, which stops them; the title page comes next.
+X86_EXTERN_FUNC(__imp__sub_0006FC42);
+X86_FUNC(sub_0006FC42) {
+    uint32_t state = ctx.ecx + 0x8C;
+    if (g_options.skip_logos && kernel::R32(state) == 2) kernel::W32(state, 3);
+    __imp__sub_0006FC42(ctx, base);
 }

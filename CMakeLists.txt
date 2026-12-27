@@ -37,3 +37,23 @@ endif()
 
 # target name = GAME_EXE in build.bat, xbe = GAME_XBE
 add_xbe_image(JediStarfighter default.xbe game.toml ${GAME_PARTITIONS} game)
+
+# NOMINMAX: Windows' headers would make macros of min and max
+target_compile_definitions(JediStarfighter PRIVATE NOMINMAX)
+target_link_libraries(JediStarfighter PRIVATE shell32 advapi32)
+
+# SMAA's shader as text in a header, for src/common/smaa.cpp
+set(SMAA_FILE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/smaa/SMAA.hlsl)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SMAA_FILE})
+file(READ ${SMAA_FILE} SMAA_TEXT)
+string(REPLACE "\r" "" SMAA_TEXT "${SMAA_TEXT}")
+set(SMAA_HEADER "#pragma once\ninline constexpr const char* kSmaaHlsl = R\"SMAA(${SMAA_TEXT})SMAA\";\n")
+set(SMAA_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+set(SMAA_OLD "")
+if(EXISTS ${SMAA_DIR}/smaa_hlsl.h)
+    file(READ ${SMAA_DIR}/smaa_hlsl.h SMAA_OLD)
+endif()
+if(NOT SMAA_OLD STREQUAL SMAA_HEADER)
+    file(WRITE ${SMAA_DIR}/smaa_hlsl.h "${SMAA_HEADER}")
+endif()
+target_include_directories(JediStarfighter PRIVATE ${SMAA_DIR})

@@ -8,6 +8,25 @@ with our xboxrecomp-based port. Windows only for now, as the toolkit is; see
 > [!NOTE]
 > No game files are included. Supply your own copy of the game.
 
+## Playing
+
+F10 (or Back and Start together) opens the settings. The game starts close to
+the original; the rest is there to turn on:
+
+- Display: 4:3 to 32:9 or the window's own shape, field of view, HUD size,
+  hidden HUD, frame interpolation above 60 Hz, a frame rate display with a
+  graph, stereoscopic 3D, ready-made pictures
+- Picture: SMAA and FXAA, temporal smoothing, sharpening, bloom, ambient
+  occlusion, motion blur, brightness to saturation, a TV's colours, draw
+  distance
+- Sound: a volume for each kind of sound, night mode, surround and spatial
+  sound
+- Controls: keyboard, mouse and controller bindings, stick dead zone,
+  vibration
+- Gameplay: skip the logos, cheats, save backups, Add to Steam
+
+F2 saves a screenshot.
+
 ## Building (Windows)
 
 1. Install Visual Studio 2022 with **Desktop development with C++**,
@@ -18,6 +37,9 @@ with our xboxrecomp-based port. Windows only for now, as the toolkit is; see
 3. Run `build.bat`. The first build recompiles the game. The exe is
    `out\build\release\JediStarfighter.exe`.
 
+To share a build without the game: `python tools\package.py` writes a zip to
+`out\dist` and checks that nothing of the game is in it.
+
 ## Layout
 
 - `sdk/`: a copy of Xbox XBE Recomp (upstream commit in `docs/STATE.md`),
@@ -25,12 +47,17 @@ with our xboxrecomp-based port. Windows only for now, as the toolkit is; see
 - `config/game.toml`: the recompiler's input for this game (addresses of XDK
   functions and data in the XBE, no game code)
 - `src/common/game_info.cpp`: the game's name, settings and hooks;
-  `src/game/`: overrides of recompiled functions
+  `src/common/`: the options' code; `src/game/`: overrides of recompiled
+  functions
+- `third_party/smaa/`: SMAA, as its authors publish it
 
 ## Credits
 
 - [Xbox XBE Recomp](https://github.com/TGP482/XboxXBERecomp), the recompiler
   and runtime this is built on, MIT licensed (`sdk/LICENSE`).
+- [SMAA](https://github.com/iryoku/smaa) by Jorge Jimenez, Jose I.
+  Echevarria, Belen Masia, Fernando Navarro and Diego Gutierrez, MIT licensed
+  (`third_party/smaa/LICENSE.txt`).
 - [XenonRecomp](https://github.com/hedge-dev/XenonRecomp), [Zydis](https://github.com/zyantific/zydis),
   [toml++](https://github.com/marzer/tomlplusplus), [Dear ImGui](https://github.com/ocornut/imgui)
   and [SDL](https://github.com/libsdl-org/SDL), as the toolkit credits them.

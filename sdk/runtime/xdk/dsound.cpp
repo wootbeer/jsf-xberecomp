@@ -308,7 +308,7 @@ struct Shown {
 
 struct Voice {
     uint32_t obj = 0;
-    uint32_t creator = 0;  // for dsound::SetLevelHook, buffers only
+    uint32_t creator = 0;  // for dsound::SetLevelHook
     bool stream = false;
     int refs = 1;
     // format
@@ -3152,7 +3152,7 @@ static uint32_t CreateStream(Voice& v, const uint32_t* a) {
 }
 static const Listed kListCreateStream("CreateStream", true, CreateStream);
 
-static uint32_t NewStream(uint32_t desc, uint32_t out) {
+static uint32_t NewStream(uint32_t creator, uint32_t desc, uint32_t out) {
     XDK_REQUIRE("dsound", XDK_KEY(CDirectSoundStream_Vtable), XDK_KEY(CDirectSoundStream_Vtable2),
                 XDK_DATA(DSound_StreamVtable), XDK_DATA(DSound_StreamVtable2));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
@@ -3162,6 +3162,7 @@ static uint32_t NewStream(uint32_t desc, uint32_t out) {
     W32(obj + XDK_CDirectSoundStream_Vtable, kStreamVtable);
     W32(obj + XDK_CDirectSoundStream_Vtable2, kStreamVtable2);
     g_voices[obj].obj = obj;
+    g_voices[obj].creator = creator;
     const uint32_t a[2] = {obj, desc};
     if (uint32_t error = CallVoice("CreateStream", CreateStream, a, 2)) {
         EndVoice(g_voices[obj]);
@@ -3171,8 +3172,8 @@ static uint32_t NewStream(uint32_t desc, uint32_t out) {
     return 0;
 }
 
-HLE_STDCALL(DirectSoundCreateStream, 2) { return NewStream(a[0], a[1]); }
-HLE_STDCALL(IDirectSound_CreateSoundStream, 4) { return NewStream(a[1], a[2]); }
+HLE_STDCALL(DirectSoundCreateStream, 2) { return NewStream(R32(ctx.esp), a[0], a[1]); }
+HLE_STDCALL(IDirectSound_CreateSoundStream, 4) { return NewStream(R32(ctx.esp), a[1], a[2]); }
 
 #define STREAM_EXPORT(symbol, name, nargs)                          \
     static uint32_t str_##name(Voice& v, const uint32_t* a);        \

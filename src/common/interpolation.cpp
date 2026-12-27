@@ -14,7 +14,8 @@
 #include <tuple>
 
 #include "app/app.h"
-#include "app/panel.h"
+#include "common/options.h"
+#include "common/stereo.h"
 #include "core/log.h"
 #include "gpu/texture.h"
 #include "kernel/kernel.h"
@@ -22,24 +23,12 @@
 
 namespace interpolation {
 
-bool g_on = false;
-
 namespace {
 
 constexpr uint32_t kView = 2, kProjection = 3, kWorld = 256;  // State::transforms
 constexpr size_t kPositionRow = 150;  // State::vsc: x, y, z and w of the position, in all 12 of the game's programs
 constexpr uint64_t kReplayTarget = 1ull << 33;  // of a target's key, between its address and its size
 constexpr uint32_t kSlowestDisplay = 75;        // no pictures between for one this slow
-
-using Matrix = std::array<double, 16>;
-
-Matrix Mul(const Matrix& a, const Matrix& b) {
-    Matrix o{};
-    for (size_t r = 0; r < 4; r++)
-        for (size_t c = 0; c < 4; c++)
-            for (size_t k = 0; k < 4; k++) o[r * 4 + c] += a[r * 4 + k] * b[k * 4 + c];
-    return o;
-}
 
 // a Direct3D matrix the other way round
 Matrix Turned(const std::array<float, 16>& m) {
@@ -49,7 +38,25 @@ Matrix Turned(const std::array<float, 16>& m) {
     return o;
 }
 
-bool Invert(const Matrix& m, Matrix& out) {
+bool Program(const gpu::State& s) { return (s.vs_handle & 1) && s.vs && !s.vs->program.empty(); }
+
+}  // namespace
+
+float Narrowed(const gpu::State& s) {
+    constexpr size_t kViewportScale = 58;
+    float half = float(s.viewport.w) / 2, k = half > 0 ? s.vsc[kViewportScale][0] / half : 1;
+    return k > 0.1f && k < 1 ? k : 1;
+}
+
+Matrix Mul(const Matrix& a, const Matrix& b) {
+    Matrix o{};
+    for (size_t r = 0; r < 4; r++)
+        for (size_t c = 0; c < 4; c++)
+            for (size_t k = 0; k < 4; k++) o[r * 4 + c] += a[r * 4 + k] * b[k * 4 + c];
+    return o;
+}
+
+bool Inverse(const Matrix& m, Matrix& out) {
     double a[4][8] = {};
     for (size_t r = 0; r < 4; r++) {
         for (size_t c = 0; c < 4; c++) a[r][c] = m[r * 4 + c];
@@ -73,6 +80,8 @@ bool Invert(const Matrix& m, Matrix& out) {
         for (size_t c = 0; c < 4; c++) out[r * 4 + c] = a[r][4 + c];
     return true;
 }
+
+namespace {
 
 template <typename T>
 bool Finite(const T& m) {
@@ -102,18 +111,7 @@ bool Reshaped(const Matrix& a, const Matrix& b) {
     return false;
 }
 
-void DrawRow() {
-    if (app::panel::OptionRow("FRAME INTERPOLATION", g_on ? "ON" : "OFF")) {
-        g_on = !g_on;
-        app::Save();
-    }
-}
-
-void RestoreRow() { g_on = false; }
-
 }  // namespace
-
-void Init() { app::panel::AddRows({"RENDER RESOLUTION", DrawRow, RestoreRow}); }
 
 uint8_t* Interpolator::Memory::Keep(const void* p, size_t n) {
     size_t at = (used_ + 15) & ~size_t(15);
@@ -145,7 +143,10 @@ void Interpolator::Frame::Clear() {
 
 float Interpolator::Rate() {
     presents_++;
-    uint32_t hz = g_on ? app::RefreshRate() : 0;
+    places_before_.swap(places_);
+    places_.clear();
+    std::sort(places_before_.begin(), places_before_.end(), [](const auto& a, const auto& b) { return a[3] < b[3]; });
+    uint32_t hz = g_options.interpolation ? app::RefreshRate() : 0;
     return hz > kSlowestDisplay ? float(hz) : 0;
 }
 
@@ -180,11 +181,13 @@ void Interpolator::CopyLayout(const gpu::Assembled& from, gpu::Assembled& to) {
 }
 
 bool Interpolator::Geometry(const gpu::State& s, gpu::Assembled& a) {
+    part_ = s.note[0];
     if (draw_ < 0) return !replaying_;
     if (replaying_) {
         if (next_ >= end_) return false;
         const Draw& d = kept_->draws[next_++];
         draw_ = next_ - 1;
+        part_ = d.part;
         CopyLayout(d.geometry, a);
         // the renderers ask only whether there are any
         if (d.converted == a.vertices.empty()) a.vertices.resize(d.converted ? 1 : 0);
@@ -202,7 +205,9 @@ bool Interpolator::Geometry(const gpu::State& s, gpu::Assembled& a) {
         d.geometry.index_src = now_->memory.Keep(a.index_src, size_t(a.index_count) * (a.index16 ? 2 : 4));
     }
 
-    d.program = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
+    d.program = Program(s);
+    d.part = part_;
+    if (d.program) d.narrowed = Narrowed(s);
     // The shadow map, a colour surface with no memory, stays the newer frame's: what it falls on is looked up in it by
     // where that is in the newer frame
     blend_ = !a.pretransformed && !(s.rt.header && !s.rt.data);
@@ -221,15 +226,14 @@ bool Interpolator::Geometry(const gpu::State& s, gpu::Assembled& a) {
     return true;
 }
 
-// the state's view and projection, among the frame's
-int32_t Interpolator::FindCamera(const gpu::State& s, bool program) {
+uint64_t Interpolator::CameraKey(const gpu::State& s, bool program, std::array<float, 16>& port) {
     const auto& view = s.transforms[kView];
     const auto& projection = s.transforms[kProjection];
     uint32_t w = 640, h = 480;
     gpu::SurfaceSize(s.rt.header ? s.rt : s.zs, w, h);
     const auto& v = s.viewport;
     // as the renderers' FillTransformConstants has it
-    std::array<float, 16> port = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    port = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     if (!program && w && h) {
         port[0] = float(v.w) / float(w);
         port[5] = float(v.h) / float(h);
@@ -240,12 +244,21 @@ int32_t Interpolator::FindCamera(const gpu::State& s, bool program) {
     }
     uint64_t key = gpu::Hash(view.data(), sizeof(view), program);
     key = gpu::Hash(projection.data(), sizeof(projection), key);
-    key = gpu::Hash(port.data(), sizeof(port), key);
+    return gpu::Hash(port.data(), sizeof(port), key);
+}
+
+// the state's view and projection, among the frame's
+int32_t Interpolator::FindCamera(const gpu::State& s, bool program) {
+    const auto& view = s.transforms[kView];
+    const auto& projection = s.transforms[kProjection];
+    std::array<float, 16> port;
+    uint64_t key = CameraKey(s, program, port);
     auto [it, made] = now_->camera_of.try_emplace(key, uint32_t(now_->cameras.size()));
     if (made) {
         Camera c{};
-        c.m = Mul(Turned(port), Mul(Turned(projection), Turned(view)));
-        c.invertible = Finite(c.m) && Invert(c.m, c.inverse);
+        c.plain = Mul(Turned(projection), Turned(view));
+        c.m = Mul(Turned(port), c.plain);
+        c.invertible = Finite(c.m) && Inverse(c.m, c.inverse);
         c.perspective = projection[11] != 0;
         c.forward = {view[2], view[6], view[10]};
         now_->cameras.push_back(c);
@@ -283,6 +296,107 @@ void Interpolator::AddObject(Draw& d, const Rows& rows) {
     now_->links.push_back({key_, it->second});
 }
 
+// Fixed function's rows have the viewport in them, a program's have not: for one the size of the target the same.
+bool Interpolator::See(const gpu::State& s, Sight& out) const {
+    const auto& p = s.transforms[kProjection];
+    if (!Finite(p) || p[0] == 0 || p[5] == 0 || p[11] == 0 || p[15] != 0 || p[10] == 0 || p[14] >= 0) return false;
+    const auto& v = s.transforms[kView];
+    // the view is a turn and a move: the way back is by its columns
+    for (size_t i = 0; i < 3; i++) {
+        out.forward[i] = v[i * 4 + 2] * (p[11] > 0 ? 1.0f : -1.0f);
+        out.eye[i] = -(v[12] * v[i * 4] + v[13] * v[i * 4 + 1] + v[14] * v[i * 4 + 2]);
+    }
+    bool program = Program(s);
+    out.seen = Mul(Turned(p), Turned(v));
+    out.stepped = false;
+    if (replaying_) {
+        std::array<float, 16> port;
+        auto at = kept_->camera_of.find(CameraKey(s, program, port));
+        int32_t before = at == kept_->camera_of.end() ? -1 : kept_->cameras[at->second].before;
+        if (before >= 0) {
+            const Matrix& was = last_->cameras[size_t(before)].plain;
+            for (size_t i = 0; i < 16; i++) {
+                double way = out.seen[i] - was[i];
+                out.seen[i] -= way * (1 - double(t_));
+                out.step[i] = out.seen[i] - way;
+            }
+            out.stepped = true;
+        }
+    }
+    if (program) {
+        double k = double(Narrowed(s));
+        for (size_t c = 0; c < 4; c++) out.seen[c] *= k, out.step[c] *= k;
+    }
+    return Finite(out.seen);
+}
+
+// By its place alone: what stands still has the very same one each frame, or for a program's rows, which the camera is
+// in, all but the same
+bool Interpolator::Still(const gpu::State& s) {
+    if (replaying_) return draw_ >= 0 && kept_->draws[size_t(draw_)].still;
+    std::array<float, 12> at{};
+    bool program = Program(s);
+    double away = 0;
+    if (!program) {
+        Matrix w = Turned(s.transforms[kWorld]);
+        for (size_t i = 0; i < 12; i++) at[i] = float(w[i]);
+    } else {
+        Matrix inverse, rows;
+        if (!Inverse(Mul(Turned(s.transforms[kProjection]), Turned(s.transforms[kView])), inverse)) return false;
+        for (size_t i = 0; i < 16; i++) rows[i] = double(s.vsc[kPositionRow + i / 4][i % 4]);
+        Matrix w = Mul(inverse, rows);
+        if (!Finite(w)) return false;
+        for (size_t i = 0; i < 12; i++) at[i] = float(w[i]);
+        away = std::abs(rows[15]);
+    }
+    places_.push_back(at);
+    double size = std::max(Length(double(at[0]), double(at[4]), double(at[8])), 1e-6);
+    float near_enough = program ? float(0.01 + 5e-6 * away) : 0.001f;
+    auto from = std::lower_bound(places_before_.begin(), places_before_.end(), at[3] - near_enough,
+                                 [](const auto& p, float x) { return p[3] < x; });
+    bool still = false;
+    for (; from != places_before_.end() && (*from)[3] <= at[3] + near_enough && !still; ++from) {
+        still = true;
+        for (size_t i = 0; i < 12 && still; i++) {
+            float most = i % 4 == 3 ? near_enough : float((program ? 1e-3 : 1e-5) * size);
+            still = std::abs((*from)[i] - at[i]) <= most;
+        }
+    }
+    if (draw_ >= 0) now_->draws[size_t(draw_)].still = still;
+    return still;
+}
+
+// Each eye's picture is the other's moved aside, the further the thing the more, about where the screen is
+void Interpolator::MoveEye(const Draw& d, float* rows) const {
+    if (!Stereo::On() || d.part == kOther) return;
+    float by = (eye_ ? 2.0f : -2.0f) * Stereo::Depth() / d.narrowed;
+    for (size_t i = 0; i < 4; i++) rows[i] += by * rows[12 + i];
+    // a marker goes with the far things it is over
+    if (d.part == kScene) rows[3] -= by * Stereo::Plane() * focus_;
+}
+
+// The screen's place in the 3D: the nearest of what moves about the middle, in play the player's ship. Followed slowly,
+// for something passing by would move the whole picture
+void Interpolator::FindFocus() {
+    if (!Stereo::On()) return;
+    float moving = 0, any = 0;
+    for (const Object& o : kept_->objects) {
+        double x, y;
+        if (!kept_->cameras[size_t(o.camera)].perspective || !Origin(o.rows, x, y)) continue;
+        if (std::abs(x) > 0.3 || std::abs(y) > 0.6) continue;
+        float d = o.rows[15];
+        bool moves = o.velocity[0] != 0 || o.velocity[1] != 0 || o.velocity[2] != 0;
+        if (moves && (!moving || d < moving)) moving = d;
+        if (!any || d < any) any = d;
+    }
+    float to = moving ? moving : any;
+    if (!to) return;
+    auto now = std::chrono::steady_clock::now();
+    float seconds = std::chrono::duration<float>(now - focused_).count();
+    focused_ = now;
+    focus_ = focus_ && seconds < 2 ? focus_ + (to - focus_) * (1 - std::exp(-seconds / 0.7f)) : to;
+}
+
 void Interpolator::Constants(float (*vsc)[4], gpu::DrawConstants& c) {
     if (draw_ < 0) return;
     if (!replaying_) {
@@ -294,10 +408,12 @@ void Interpolator::Constants(float (*vsc)[4], gpu::DrawConstants& c) {
         return;
     }
     const Draw& d = kept_->draws[size_t(draw_)];
-    if (d.object < 0 || !kept_->objects[size_t(d.object)].moved) return;
+    if (d.object < 0) return;
     const Object& o = kept_->objects[size_t(d.object)];
+    if (!o.moved && !Stereo::On()) return;
     Rows rows;
-    for (size_t i = 0; i < rows.size(); i++) rows[i] = o.before[i] * (1 - t_) + o.rows[i] * t_;
+    for (size_t i = 0; i < rows.size(); i++) rows[i] = o.moved ? o.before[i] * (1 - t_) + o.rows[i] * t_ : o.rows[i];
+    MoveEye(d, rows.data());
     if (d.program) std::memcpy(vsc[kPositionRow], rows.data(), sizeof(rows));
     else std::copy(rows.begin(), rows.end(), std::begin(c.wvp));
 }
@@ -310,7 +426,9 @@ bool Interpolator::FrameKept() {
     now_->Clear();
     kept_->number = presents_;
     bool follows = last_->number && last_->number + 1 == presents_;
-    return follows && Pair(*kept_, *last_);
+    bool between = follows && Pair(*kept_, *last_);
+    FindFocus();
+    return between;
 }
 
 // finds each object's place in the frame before; false when there is nothing to show between the two
@@ -457,7 +575,8 @@ bool Interpolator::Pair(Frame& now, const Frame& last) {
     return moved && !cut;
 }
 
-void Interpolator::BeginReplay(float t, uint32_t /*eye*/) {
+void Interpolator::BeginReplay(float t, uint32_t eye) {
+    eye_ = eye;
     t_ = std::clamp(t, 0.0f, 1.0f);
     replaying_ = true;
     draw_ = -1;
