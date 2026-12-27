@@ -66,6 +66,9 @@ fs::path MatchCase(const fs::path& dir, const std::vector<std::string>& parts) {
     return cur;
 }
 
+constexpr size_t kAheadLeast = 4096;
+constexpr size_t kAheadMost = 256 * 1024;
+
 struct File : Object {
     fs::path host;
     std::string xbox;
@@ -80,6 +83,10 @@ struct File : Object {
     bool delete_on_close = false;
     bool writable = true;  // opened with write access; setting the end of file needs it
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
+    // of a file in the game's folder or on its disc image, which nothing writes: small reads come from here
+    bool game = false;
+    std::vector<uint8_t> ahead;
+    uint64_t ahead_at = 0;
     File() : Object(ObjType::File) {}
     ~File() override {
         if (fp) std::fclose(fp);
@@ -228,6 +235,7 @@ namespace {
 struct Target {
     std::string host;                    // empty on the disc image or unmapped
     bool disc = false;                   // on the mounted disc image
+    bool game = false;                   // in the game's folder
     const Disc::Entry* entry = nullptr;  // there: the file or folder, null when missing
 };
 
@@ -269,8 +277,8 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
     for (auto& part : parts)
         if (part.find(':') != std::string::npos) return {};
     if (best->first == kCdRom)
-        if (const Disc* disc = MountedDisc()) return {{}, true, disc->Find(parts)};
-    return {MatchCase(best->second, parts).string()};
+        if (const Disc* disc = MountedDisc()) return {.disc = true, .entry = disc->Find(parts)};
+    return {.host = MatchCase(best->second, parts).string(), .game = best->first == kCdRom};
 }
 
 // a bare name with no device is missing in \??, any longer path misses a folder first
@@ -297,6 +305,7 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t hand
     auto f = std::make_shared<File>();
     f->xbox = Normalize(name);
     f->entry = e;
+    f->game = true;
     f->dir = e->dir;
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, 1);
@@ -424,6 +433,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     f->fp = fp;
     f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE
     f->writable = access & kWriteAccess;
+    f->game = t.game && !f->writable;
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
     LOG_FIRST(400, "open %s", name.c_str());
@@ -454,6 +464,7 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
     f->xbox = Normalize(name);
     f->dir = fs::is_directory(host, ec);
     f->writable = access & kWriteAccess;
+    f->game = t.game && !f->writable;
     if (!f->dir) {
         f->fp = OpenExisting(host);
         if (!f->fp) return kAccessDenied;
@@ -478,6 +489,36 @@ static uint64_t Offset(File& f, uint32_t off) {
     return o >= 0 ? uint64_t(o) : f.pos;
 }
 
+// A read of a few bytes from the block read ahead. Titles take whole packages apart a byte at a time, and a seek and
+// a read of the host's file for each is most of a load. A block starts small and doubles while the file is read on
+// from it. Returns how much was read, less than len at the end of the file
+static uint32_t ReadAhead(File& f, uint64_t pos, uint8_t* out, uint32_t len) {
+    uint32_t n = 0;
+    while (n < len) {
+        uint64_t at = pos + n;
+        uint64_t end = f.ahead_at + f.ahead.size();
+        if (at < f.ahead_at || at >= end) {
+            size_t size = !f.ahead.empty() && at == end ? std::min(f.ahead.size() * 2, kAheadMost) : kAheadLeast;
+            f.ahead.resize(size);
+            f.ahead_at = at;
+            size_t got;
+            if (f.entry) {
+                got = MountedDisc()->Read(*f.entry, at, f.ahead.data(), uint32_t(size));
+            } else {
+                Seek(f.fp, at);
+                got = std::fread(f.ahead.data(), 1, size, f.fp);
+            }
+            f.ahead.resize(got);
+            if (!got) break;
+            end = at + got;
+        }
+        uint32_t some = uint32_t(std::min<uint64_t>(len - n, end - at));
+        std::memcpy(out + n, f.ahead.data() + (at - f.ahead_at), some);
+        n += some;
+    }
+    return n;
+}
+
 // pages is the FILE_SEGMENT_ELEMENT array for scatter and gather, 0 for one buffer
 static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     uint32_t h = a[0], event = a[1], apc = a[2], apc_ctx = a[3], iosb = a[4], buf = a[5], len = a[6], off = a[7];
@@ -487,9 +528,11 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     ResetEvent(*f);
     std::lock_guard<std::mutex> lock(f->io);
     uint64_t pos = Offset(*f, off);
-    if (f->fp) Seek(f->fp, pos);
     uint32_t n = 0;
-    while (n < len) {
+    bool small = f->game && !write && !pages && len < kAheadLeast;
+    if (small) n = ReadAhead(*f, pos, static_cast<uint8_t*>(HostPtr(buf)), len);
+    else if (f->fp) Seek(f->fp, pos);
+    while (!small && n < len) {
         uint32_t at = pages ? R32(pages + n / 0x1000 * 8) + n % 0x1000 : buf + n;
         uint32_t chunk = pages ? std::min(len - n, 0x1000 - n % 0x1000) : len;
         size_t done = f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk)

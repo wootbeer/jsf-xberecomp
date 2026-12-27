@@ -266,6 +266,9 @@ public:
         colour_ = 0xFFFFFFFF;
         if (flat_) Measure(s, vertices, stride);
         Count(s, vertices != nullptr);
+        // a screen that opens over play is drawn after its own panel: from there on by its rules, not from the next
+        // frame, or its buttons would be put with the corner panels they are over for one frame
+        if (flat_ && kind_ == Kind::Play && flat_draws_ >= 4 && scene_draws_ && Covered() >= 0.5f) kind_ = Kind::Over;
         if (g_static) {
             Pretransformed(1, 0);
             return true;
@@ -313,7 +316,7 @@ public:
         bool counted = Wide();  // else the frame was not looked at: just started, or the setting changed
         g_ratio = SettingRatio();
         backdrop_run_ = backdrop_ ? backdrop_run_ + 1 : 0;
-        float covered = float(cover_.count()) / float(cover_.size());
+        float covered = Covered();
         // over play: in at half the screen covered, out below a third. Play's HUD covers about a fifth
         Kind now = counted ? Kind::Play : kind_;
         if (Wide() && counted) {
@@ -322,9 +325,10 @@ public:
             else if (!scene_draws_) now = Kind::Static;
             else if (covered >= (kind_ == Kind::Over ? 0.33f : 0.5f)) now = Kind::Over;
         }
-        if (now != kind_ && logged_ < 40) {
+        if (now != logged_kind_ && logged_ < 40) {
             static const char* const kNames[] = {"play", "a screen over play", "a menu or movie, 4:3"};
             logged_++;
+            logged_kind_ = now;
             LOGI("widescreen: %s (%u 3D draws, %u flat ones over %.0f%% of the screen)", kNames[int(now)], scene_draws_,
                  flat_draws_, 100 * covered);
         }
@@ -520,6 +524,8 @@ private:
         }
     }
 
+    float Covered() const { return float(cover_.count()) / float(cover_.size()); }
+
     bool FullWidth() const { return box_->x0 <= 0.5f && box_->x1 >= w_ - 1.5f; }
 
     // a menu's backdrop has been up for some frames: Edges then moves nothing
@@ -681,7 +687,7 @@ private:
     gpu::Viewport viewport_;
     std::array<float, 4> scale_{}, offset_{};
     // the frame
-    Kind kind_ = Kind::Static;
+    Kind kind_ = Kind::Static, logged_kind_ = Kind::Static;
     uint32_t scene_draws_ = 0, flat_draws_ = 0;
     std::bitset<kColumns * kLines> cover_;  // cells flat draws cover
     bool movie_ = false, backdrop_ = false;

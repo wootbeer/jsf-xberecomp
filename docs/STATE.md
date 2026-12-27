@@ -35,8 +35,24 @@
   8. `runtime/gpu/render_thread.cpp`, `render_hooks.h`: ReplayRate and the
      hooks after it: the last whole frame's commands are kept, and drawn
      again for pictures between frames. `app/main.cpp`: RefreshRate is public.
+  9. `runtime/kernel/files.cpp`: small reads of the game's files come from a
+     block read ahead.
+  10. `runtime/xdk/d3d8.cpp`: draws from a vertex buffer locked 8 times or
+     more a frame read a copy, so its locks wait for nothing. A copy in the
+     ring of DrawVerticesUP never lies across its two halves (upstream bug:
+     its start could be written again too early).
 
-## Widescreen (jsfrecomp's design; not yet run on Windows)
+## Loading and menu speed (not yet run on Windows)
+
+- From run 14's log: 9.4 s on `common.pak` at the start, read a byte at a
+  time (jsfrecomp counted 473,000 reads); a mission's load about 5 s, at 13
+  to 22 fps; the mission menus at 13 to 25 fps, waiting for the render
+  thread at each of 5,000 draws (one vertex buffer for all Flash shapes).
+- Changes 9 and 10, and `src/game/hooks.cpp`: the loading bar (0x74E32)
+  drew a frame, waiting for the display, at each hundredth; now at most 20 a
+  second.
+
+## Widescreen (jsfrecomp's design; seen in a mission by the owner)
 
 - `src/common/widescreen.cpp` changes the draws, on the title's thread;
   `src/game/widescreen_hooks.cpp` the culling, the target markers' edge
@@ -45,8 +61,8 @@
   the screen's sides), full-width 2D stretches, menus and movies are 4:3.
 - F10: ASPECT RATIO (automatic, 4:3, 16:9, 21:9), HUD POSITION.
 - What a frame is (play, a screen over play, a menu) is known from the one
-  before: a new screen's first frame is drawn by the old rules. jsfrecomp
-  redid that frame; here its draws are already with the renderer.
+  before. A screen that opens over play is also known within its first frame,
+  once its panel is drawn (the pause buttons jumped to the sides for a frame).
 - Known, as in jsfrecomp: the sun's glow goes out near the wide screen's
   sides, as the game takes it for off its 4:3 screen.
 
@@ -95,7 +111,9 @@
 1. Owner: play on through the campaign; F3 captures (which now also list
    skipped draws and why) at anything wrong, F4 captures sound.
 2. Send our `sdk/` changes upstream; drop the bring-up log lines (change 2).
-3. Owner: try widescreen, then frame interpolation, each alone (above).
+3. Owner: loading and menu speed, the pause menu; then frame interpolation.
+   Choose what to bring over from Concept of Love (its `toolkit/` is on the
+   same upstream commit).
 4. Other systems: decide whether the port is worth it against jsfrecomp.
 5. Effects 2 to 5 of the DSP image are not reproduced (log); listen for it.
    Symbols still 0 are networking, or not called by the game.

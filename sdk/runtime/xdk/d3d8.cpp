@@ -563,6 +563,27 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
 
 HLE_STDCALL(D3DDevice_Release, 0) { return 1; }
 
+// Vertex buffers a title fills again for draw after draw of one frame (a Flash interface has one for all its shapes):
+// each lock would wait until the render thread has taken the draw before. Their draws read a copy instead, as
+// DrawVerticesUP's do, and nothing is left to wait for.
+namespace {
+std::unordered_map<uint32_t, uint32_t> g_refills, g_refills_before;  // locks by header, this frame and the last
+
+void NoteRefill(uint32_t res) {
+    if (!(R32(res) & 0x70000)) g_refills[res]++;  // 0 a vertex buffer
+}
+
+// only while it goes on: a copy is somewhere else every frame, and the render hooks know a mesh by its place
+bool Refilled(uint32_t res) {
+    constexpr uint32_t kMany = 8;
+    for (const auto* locks : {&g_refills, &g_refills_before}) {
+        auto it = locks->find(res);
+        if (it != locks->end() && it->second >= kMany) return true;
+    }
+    return false;
+}
+}  // namespace
+
 // synchronisation, the renderer never runs behind
 
 HLE_STDCALL(D3D_BlockOnResource, 1) {
@@ -612,6 +633,7 @@ HLE_STDCALL(D3DResource_BlockUntilNotBusy, 1) {
 HLE_STDCALL(D3D_BlockOnNonSurfaceResource, 1) {
     if (a[0] && g_backend) {
         std::lock_guard<std::recursive_mutex> lock(g_lock);
+        NoteRefill(a[0]);
         g_backend->WaitResource(a[0]);
     }
     gpu::MarkDirty(a[0]);
@@ -944,6 +966,8 @@ static uint32_t SwapFrame() {
     app::WaitForFocus();
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_presents++;
+    g_refills_before.swap(g_refills);
+    g_refills.clear();
     LOG_FIRST(3, "d3d: Swap %u", g_presents.load());
     // the kept display is shown until the title presents its own
     kernel::SetSavedDataAddress(0);
@@ -1694,13 +1718,44 @@ struct InputDraw {
 };
 }  // namespace
 
+// one draw on a copy of its vertices, where its buffer is one the title keeps refilling; put back as this goes
+namespace {
+uint32_t UpVertices(const void* src, uint32_t bytes);
+uint32_t VertexBytes();
+
+struct CopiedDraw {
+    // the vertices of stream 0 the draw may read, which are the first count of the copy
+    CopiedDraw(uint32_t first, uint32_t count) : stream(g_state.streams[0]) {
+        constexpr uint64_t kMostBytes = 64 << 10;
+        if (!g_backend || !count || !Refilled(stream.vb)) return;
+        uint32_t stride = stream.stride ? stream.stride : VertexBytes();
+        uint64_t bytes = uint64_t(count) * stride;
+        if (!bytes || bytes > kMostBytes) return;
+        uint32_t from = mem::VirtualFromPhysical(R32(stream.vb + 4)) + stream.offset + first * stride;
+        g_state.streams[0] = {UpVertices(HostPtr(from), uint32_t(bytes)), stream.stride};
+        made = true;
+    }
+    ~CopiedDraw() { g_state.streams[0] = stream; }
+    gpu::State::Stream stream;
+    bool made = false;
+};
+
+// another stream's vertices are numbered as stream 0's
+bool OneStream() {
+    if (!(g_state.vs_handle & 1)) return true;
+    return g_state.vs && std::all_of(g_state.vs->inputs.begin(), g_state.vs->inputs.end(),
+                                     [](const auto& in) { return in.stream <= 0; });
+}
+}  // namespace
+
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
     InputDraw input;
     HookedDraw draw(a[0], a[1], a[2], nullptr);
-    if (g_backend && draw.kept) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
+    CopiedDraw copied(a[1], OneStream() ? a[2] : 0);
+    if (g_backend && draw.kept) g_backend->Draw(g_state, a[0], copied.made ? 0 : a[1], a[2], nullptr);
     return 0;
 }
 
@@ -1711,7 +1766,18 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     InputDraw input;
     HookedDraw draw(a[0], 0, a[1], indices);
+    uint32_t lowest = 0, used = 0;
+    if (a[1] && indices && Refilled(g_state.streams[0].vb) && OneStream()) {
+        const uint16_t* index = reinterpret_cast<const uint16_t*>(indices);
+        auto [lo, hi] = std::minmax_element(index, index + a[1]);
+        lowest = *lo;
+        used = uint32_t(*hi) - *lo + 1;
+    }
+    uint32_t base_vertex = g_state.base_vertex;
+    CopiedDraw copied(base_vertex + lowest, used);
+    if (copied.made) g_state.base_vertex = 0u - lowest;
     if (g_backend && draw.kept) g_backend->Draw(g_state, a[0], 0, a[1], indices);
+    g_state.base_vertex = base_vertex;
     return 0;
 }
 
@@ -1732,7 +1798,10 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
     }
     bytes = std::min(bytes, kUpHalf);
     uint32_t room = (bytes + 63) & ~63u;
-    uint32_t pos = g_up_pos + room > kUpRing ? 0 : g_up_pos;
+    uint32_t pos = g_up_pos;
+    // whole in one half: its start is freed with the half before's draws, which may be done sooner than this one
+    if (pos % kUpHalf + room > kUpHalf) pos = (pos / kUpHalf + 1) * kUpHalf;
+    if (pos == kUpRing) pos = 0;
     uint32_t from = g_up_pos ? (g_up_pos - 1) / kUpHalf : 1, to = (pos + room - 1) / kUpHalf;
     if (to != from) {
         g_up_fence[from] = g_backend->Fence();
