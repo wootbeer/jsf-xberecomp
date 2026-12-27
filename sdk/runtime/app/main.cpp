@@ -159,7 +159,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
             if (HIWORD(lp) & KF_REPEAT) return 0;
             if (wp == VK_F3) DumpThreads();
-            if (wp == VK_F4 && dsound::g_toggle_capture) dsound::g_toggle_capture();
+            if (wp == VK_F4 && dsound::g_toggle_capture) {
+                dsound::g_toggle_capture();
+                if (dsound::g_capture) kernel::WriteState(dsound::g_capture.Folder());
+            }
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
@@ -244,11 +247,12 @@ uint32_t RefreshRate() {
     return rate;
 }
 
-void Pace() {
+void Pace(uint32_t title_rate) {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
+    if (kGame.title_frame_rate && title_rate) cap = title_rate;
     auto now = clock::now();
     if (!cap) {
         next = now;
@@ -344,7 +348,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     input::Init();
     if (app::kGame.window) app::kGame.window(app::g_hwnd);
-    std::wstring hdd = app::Instance() > 1 ? L"hdd" + std::to_wstring(app::Instance()) : L"hdd";
+    std::wstring hdd = app::kGame.hdd ? app::kGame.hdd : L"hdd";
+    if (app::Instance() > 1) hdd += std::to_wstring(app::Instance());
     if (app::Instance())
         SetWindowTextW(app::g_hwnd, (std::wstring(app::kGame.title) + L" [" + std::to_wstring(app::Instance()) + L"]").c_str());
     if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (app::ExeDir() / hdd).string())) {

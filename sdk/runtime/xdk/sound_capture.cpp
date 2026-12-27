@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "audio/audio.h"
+#include "audio/downmix.h"
 #include "core/log.h"
 #include "gpu/capture.h"
 #include "kernel/kernel.h"
@@ -44,6 +45,24 @@ struct WavHead {
 };
 static_assert(sizeof(WavHead) == 68);
 
+WavHead HeadOf(uint32_t channels, uint32_t rate, uint32_t bits, uint32_t data_bytes) {
+    constexpr uint8_t kPcm = 1;
+    constexpr uint8_t kFloat = 3;
+    WavHead h = {{'R', 'I', 'F', 'F'}, 0, {'W', 'A', 'V', 'E'}, {'f', 'm', 't', ' '}, 40, 0xFFFE, 0, 0, 0, 0,
+                 0, 22, 0, 0,
+                 {0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71},
+                 {'d', 'a', 't', 'a'}, 0};
+    h.sub_format[0] = bits == 32 ? kFloat : kPcm;
+    h.channels = uint16_t(channels);
+    h.rate = rate;
+    h.bits = h.valid_bits = uint16_t(bits);
+    h.align = uint16_t(channels * bits / 8);
+    h.bytes_per_second = rate * h.align;
+    h.data_bytes = data_bytes;
+    h.riff_bytes = uint32_t(sizeof(h)) - 8 + data_bytes;
+    return h;
+}
+
 // calls carry no types: a small whole number, else what reads as a float, else hex
 void PrintValue(std::FILE* out, uint32_t value) {
     constexpr int32_t kWhole = 1000000;
@@ -54,6 +73,11 @@ void PrintValue(std::FILE* out, uint32_t value) {
     if (whole > -kWhole && whole < kWhole) std::fprintf(out, " %d", whole);
     else if (std::fabs(real) >= kSmallest && std::fabs(real) <= kLargest) std::fprintf(out, " %g", double(real));
     else std::fprintf(out, " %08X", value);
+}
+
+// the others have their object first, which the line already names
+bool IsFreeFunction(std::string_view name) {
+    return name.starts_with("XAudio") || name.starts_with("DirectSound") || name == "SetEffect";
 }
 
 void CloseFile(std::FILE*& file) {
@@ -83,6 +107,16 @@ Call ReadCall(const Record& r) {
     return call;
 }
 
+void WriteWav(const std::filesystem::path& file, uint32_t channels, uint32_t rate, uint32_t bits,
+              std::span<const std::byte> samples) {
+    std::FILE* out = _wfopen(file.c_str(), L"wb");
+    if (!out) return;
+    WavHead h = HeadOf(channels, rate, bits, uint32_t(samples.size()));
+    std::fwrite(&h, sizeof(h), 1, out);
+    std::fwrite(samples.data(), 1, samples.size(), out);
+    CloseFile(out);
+}
+
 bool WavFile::Open(const std::filesystem::path& file, bool surround) {
     out_ = _wfopen(file.c_str(), L"wb");
     channels_ = surround ? audio::kChannels : 2;
@@ -91,19 +125,28 @@ bool WavFile::Open(const std::filesystem::path& file, bool surround) {
     return out_ != nullptr;
 }
 
+bool WavFile::OpenBin(const std::filesystem::path& file, uint32_t silence) {
+    out_ = _wfopen(file.c_str(), L"wb");
+    channels_ = 1;
+    frames_ = silence;
+    if (!out_) return false;
+    WriteHeader();
+    std::fseek(out_, long(silence * sizeof(float)), SEEK_CUR);
+    return true;
+}
+
+void WavFile::AddBin(const float* samples, uint32_t frames) {
+    if (!out_) return;
+    frames_ += frames;
+    std::fwrite(samples, sizeof(float), frames, out_);
+}
+
 void WavFile::WriteHeader() {
     constexpr uint32_t kStereoSpeakers = 0x3;
     constexpr uint32_t kSurroundSpeakers = 0x3F;
-    WavHead h = {{'R', 'I', 'F', 'F'}, 0, {'W', 'A', 'V', 'E'}, {'f', 'm', 't', ' '}, 40, 0xFFFE, 0, audio::kRate, 0, 0,
-                 32, 22, 32, 0,
-                 {0x03, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71},  // IEEE float
-                 {'d', 'a', 't', 'a'}, 0};
-    h.channels = uint16_t(channels_);
-    h.align = uint16_t(channels_ * sizeof(float));
-    h.bytes_per_second = audio::kRate * h.align;
-    h.speakers = channels_ == 2 ? kStereoSpeakers : kSurroundSpeakers;
-    h.data_bytes = frames_ * h.align;
-    h.riff_bytes = uint32_t(sizeof(h)) - 8 + h.data_bytes;
+    WavHead h = HeadOf(channels_, audio::kRate, 32, frames_ * channels_ * uint32_t(sizeof(float)));
+    if (channels_ == 2) h.speakers = kStereoSpeakers;
+    if (channels_ == audio::kChannels) h.speakers = kSurroundSpeakers;
     std::fwrite(&h, sizeof(h), 1, out_);
 }
 
@@ -114,13 +157,9 @@ void WavFile::Add(const float* mix, uint32_t frames) {
         std::fwrite(mix, sizeof(float) * channels_, frames, out_);
         return;
     }
-    // centre and back pair at -3 dB, no sub, as audio/xaudio2.cpp folds them
-    constexpr float kFold = 0.707f;
     for (uint32_t i = 0; i < frames; i++) {
-        const float* f = mix + size_t(i) * audio::kChannels;
-        float centre = f[2] * kFold;
-        float pair[2] = {f[0] + centre + f[4] * kFold, f[1] + centre + f[5] * kFold};
-        std::fwrite(pair, sizeof(pair), 1, out_);
+        audio::FrontPair pair = audio::Downmix(mix + size_t(i) * audio::kChannels, false);
+        std::fwrite(&pair, sizeof(pair), 1, out_);
     }
 }
 
@@ -151,7 +190,10 @@ void Capture::Start(bool surround) {
     FileHead head = kHead;
     head.surround = surround;
     std::fwrite(&head, sizeof(head), 1, file_);
-    std::fputs("seconds, voice (0 for the device), call, its arguments, { what they point at }\n", calls_);
+    std::fputs("seconds, voice (0 for the device), call, its arguments, { what they point at } = its answer ", calls_);
+    std::fputs("| thread, return addresses on its stack\n", calls_);
+    std::fputs("a Get or Lock has what it filled in, PacketDone tells the title of a packet with its status\n", calls_);
+    std::fputs("lines without an answer were set before the capture\n", calls_);
     start_ = std::chrono::steady_clock::now();
     LOGR("sound capture: started");
 }
@@ -183,12 +225,11 @@ void Capture::Add(const Call& call) {
     std::copy_n(call.args.begin(), call.count, words + 1);
     std::span<const char> name(call.name.data(), call.name.size());
     Write(RecordKind::Call, call.object, std::as_bytes(std::span(words, 1 + call.count)), std::as_bytes(name));
-    Print(call);
 }
 
-void Capture::Print(const Call& call) {
+void Capture::Print(const Call& call, std::optional<uint32_t> result) {
     std::fprintf(calls_, "%10.4f %08X %.*s", Now() / 1e6, call.object, int(call.name.size()), call.name.data());
-    for (uint32_t i = 1; i < call.count; i++) PrintValue(calls_, call.args[i]);
+    for (uint32_t i = !IsFreeFunction(call.name); i < call.count; i++) PrintValue(calls_, call.args[i]);
     for (const GuestBytes& m : call.memory) {
         std::fputs(" {", calls_);
         for (size_t at = 0; at + 4 <= m.bytes.size(); at += 4) {
@@ -197,6 +238,11 @@ void Capture::Print(const Call& call) {
             PrintValue(calls_, value);
         }
         std::fputs(" }", calls_);
+    }
+    if (result) {
+        std::fputs(" =", calls_);
+        PrintValue(calls_, *result);
+        if (gpu::g_print_callers) gpu::g_print_callers(calls_);
     }
     std::fputc('\n', calls_);
 }

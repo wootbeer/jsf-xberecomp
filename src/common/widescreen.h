@@ -13,7 +13,7 @@ extern uint32_t g_aspect;
 extern bool g_hud_edges;  // the corner panels against the wide screen's sides
 
 void Init();          // GameInfo::init
-float FrameAspect();  // GameInfo::frame_aspect, any thread
+float FrameAspect();  // GameInfo::frame_aspect, on the title's thread as it presents a frame
 
 // from the game's hooks, on its own threads
 

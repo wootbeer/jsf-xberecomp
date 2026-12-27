@@ -35,4 +35,5 @@ const app::GameInfo app::kGame = {
     .pad = app::panel::Pad,               // changes a polled pad
     .rumble = nullptr,                    // changes a rumble before it is set
     .frame_aspect = widescreen::FrameAspect,  // the shape the frame is shown at
+    .title_frame_rate = true,             // locked to the game's own 60: its speed is not proven above it
 };

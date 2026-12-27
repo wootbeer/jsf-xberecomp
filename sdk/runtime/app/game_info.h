@@ -15,6 +15,22 @@ struct Option {  // a setting in the settings file, flag or value
     bool* flag;
     uint32_t* value;
 };
+// a font the game keeps as a picture and a table of where its letters are
+struct PictureFont {
+    struct Letter {
+        uint16_t code;
+        uint16_t left;  // in the picture
+        uint16_t top;
+        uint16_t right;
+        uint16_t bottom;
+        int16_t before;  // room to its left
+        int16_t advance;
+    };
+    uint32_t width = 0;
+    std::vector<uint8_t> alpha;  // the picture, width bytes a row
+    float line = 0;              // a line's height in it
+    std::vector<Letter> letters;
+};
 struct GameInfo {
     const wchar_t* title;        // window and splash
     const wchar_t* short_title;  // message boxes
@@ -38,10 +54,17 @@ struct GameInfo {
     void (*rumble)(int port, uint16_t& left, uint16_t& right);
     // xbe file name, SHA-1: other releases the executable runs, each from its own [xbe] named config
     std::vector<std::pair<const char*, const char*>> releases;
-    float (*frame_aspect)();  // any thread: a wider shape the title draws for, null for the console's
+    // the title's thread, once per presented frame: a wider shape it was drawn for, null for the console's
+    float (*frame_aspect)();
     // render thread: a 3x3 matrix on the shown frame's linear colour, false for none; null for the colour blind setting
     bool (*frame_colour)(float m[9]);
     uint32_t (*language)();  // the console's language, an XC_LANGUAGE id, null for English
+    const wchar_t* hdd;      // hard disk folder beside the exe, null for "hdd"
+    std::vector<uint8_t> (*font)();  // at boot: a .ttf from the game's files for the F10 panel, empty for none
+    PictureFont (*picture_font)();   // at boot: in place of font where the game keeps a picture, no letters for none
+    // locked to the rate the title asks Direct3D for, with no MAX FRAME RATE setting: its speed isn't proven above it
+    bool title_frame_rate;
+    bool keyboard;  // the game's repo feeds it the keyboard and mouse, so INPUT DEVICES offers them
 };
 extern const GameInfo kGame;
 

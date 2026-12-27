@@ -46,12 +46,10 @@ constexpr uint32_t kViewportScale = 58, kViewportOffset = 59;  // State::vsc
 constexpr uint32_t kBackBufferPointer = SYM(D3D_Device) + 0x207C;  // CDevice_BackBuffer in the 4361 layout
 
 // d3d::Post's ids
-constexpr uint32_t kPostAspect = 1;   // the shape of the frames from here on
-constexpr uint32_t kPostSqueeze = 2;  // of the pretransformed draws from here on: scale, and what it adds in pixels
+constexpr uint32_t kPostSqueeze = 1;  // of the pretransformed draws from here on: scale, and what it adds in pixels
 
 std::atomic<float> g_ratio{k4by3};  // of the setting
 std::atomic<bool> g_static{true};   // a menu or a movie, 4:3; the game starts with its movies
-std::atomic<float> g_shown{k4by3};  // of the frame the render thread shows
 
 float SettingRatio() {
     switch (g_aspect) {
@@ -340,15 +338,11 @@ public:
         cover_.reset();
         scene_draws_ = flat_draws_ = 0;
         movie_ = backdrop_ = false;
-        float shape = g_static ? k4by3 : g_ratio.load();
-        if (shape != posted_) d3d::Post(kPostAspect, &shape, 1);
-        posted_ = shape;
     }
 
     // render thread
 
     void Command(gpu::RenderContext&, const gpu::State&, uint32_t id, const float* p, uint32_t n) override {
-        if (id == kPostAspect && n == 1) g_shown = p[0];
         if (id == kPostSqueeze && n == 2) {
             pre_scale_ = p[0];
             pre_add_ = p[1];
@@ -457,7 +451,7 @@ private:
             const auto& st = s.streams[size_t(in.stream)];
             if (!st.vb) return nullptr;
             stride = st.stride ? st.stride : layout->stream_stride[size_t(in.stream)];
-            uint32_t va = mem::VirtualFromPhysical(kernel::R32(st.vb + 4)) + lo * stride + in.offset;
+            uint32_t va = mem::VirtualFromPhysical(kernel::R32(st.vb + 4)) + st.offset + lo * stride + in.offset;
             uint32_t end = va + (hi - lo) * stride + bytes - 1;
             for (uint64_t p = va & ~(mem::kPage - 1); p <= end; p += mem::kPage)
                 if (!mem::IsCommitted(uint32_t(p))) return nullptr;
@@ -694,7 +688,7 @@ private:
     int backdrop_run_ = 0, logged_ = 0;
     Pieces panels_, play_;
     std::vector<Pieces::Piece> frames_;
-    float posted_ = 0, posted_scale_ = 1, posted_add_ = 0;
+    float posted_scale_ = 1, posted_add_ = 0;
     // render thread
     float pre_scale_ = 1, pre_add_ = 0;
     std::vector<uint8_t> moved_;
@@ -729,7 +723,7 @@ void Init() {
     app::panel::AddRows({"RENDER RESOLUTION", DrawRows, RestoreRows});
 }
 
-float FrameAspect() { return g_shown; }
+float FrameAspect() { return g_static ? k4by3 : g_ratio.load(); }
 
 float Squeeze() { return Wide() && !g_static ? k4by3 / g_ratio.load() : 1.0f; }
 

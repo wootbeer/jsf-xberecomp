@@ -22,11 +22,19 @@ inline const char* RendererName(Renderer r) {
 Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 
 struct Settings {
+    // what a player's controller port has plugged in: the keyboard and mouse, a controller, or both
+    struct Port {
+        bool keyboard = false;
+        int pad = -1;  // controller slot 0-3, -1 for none
+    };
+    static constexpr int kPorts = 4;
+
     std::string monitor;  // a Monitor::device, empty for the primary
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    bool fps_counter = false;        // drawn by the F10 panel, games with their own menu draw theirs
     uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
     bool hdr_output = true;          // HDR10 on a display with Windows HDR on
@@ -39,12 +47,15 @@ struct Settings {
     bool async_shaders = true;         // draws wait for new shaders off the render thread, settings file only
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
+    Port players[kPorts] = {{true, 0}, {false, 1}, {false, 2}, {false, 3}};  // guest ports 0 to 3
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
 };
 
 Settings& Get();
 void Load();
 void Save();
+bool GameKeepsPlayers();  // GameInfo::save writes player1 itself: the runtime then leaves the ports alone
+int KeyboardPort();       // the port the settings give the keyboard and mouse, -1 for none
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 void ApplyDisplay();  // any thread
@@ -66,7 +77,8 @@ void* FindMonitor(const std::string& device);  // HMONITOR, the primary for empt
 float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();
-// any thread: the shape the frame is shown at, GameInfo::frame_aspect, else the console's 16:9 or 4:3
+// the title's thread, once per presented frame: the shape it is shown at, GameInfo::frame_aspect, else the console's
+// 16:9 or 4:3
 float FrameAspect();
 
 std::filesystem::path ExeDir();
@@ -93,11 +105,17 @@ bool StartHandover();   // window thread, at launch; true: the game window start
 bool HandingOver();
 void FinishHandover();  // any thread but the window thread's: opens the game window, lets the old instance go
 
+// ui_font.cpp: the game's own .ttf for ImGui, sized for the screen. At boot, before a renderer takes ImGui's texture;
+// none keeps ImGui's
+void LoadUiFont(std::vector<uint8_t> ttf);
+void LoadUiFont(PictureFont font);
+float PanelTextPixels(float screen_height);
+
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
 
-// sleeps out the rest of the frame for the fps cap
-void Pace();
+// sleeps out the rest of the frame for the fps cap; the rate the title asks Direct3D for, 0 when not known
+void Pace(uint32_t title_rate = 0);
 void WaitForFocus();  // the title's thread, before a present: pause_on_focus_loss
 
 }  // namespace app

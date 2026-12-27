@@ -26,3 +26,6 @@ settings.toml
 
 # Local temporary folder
 .local
+
+# code the game reached unrecompiled, on this machine: to be added to config/game.toml by hand
+/config/missed.txt

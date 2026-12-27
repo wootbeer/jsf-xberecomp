@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1044,6 +1046,120 @@ std::vector<std::string> GuessCode(const xbe::Image& x) {
     return r;
 }
 
+std::string Address(uint32_t va) {
+    char b[16];
+    std::snprintf(b, sizeof b, "0x%06X", va);
+    return b;
+}
+
+// Config already written: what the scan finds and it lacks is added, every other line stays
+
+constexpr const char* kNotFound = "0  # not found";  // a 0 of the scan's own, which a later scan may fill in
+
+struct ConfigFile {
+    std::vector<std::string> lines;
+    std::string line_end = "\n";
+
+    explicit ConfigFile(const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        for (std::string line; std::getline(f, line);) {
+            if (line.ends_with('\r')) {
+                line.pop_back();
+                line_end = "\r\n";
+            }
+            lines.push_back(line);
+        }
+    }
+
+    bool Save(const fs::path& p) const {
+        std::ofstream f(p, std::ios::binary);
+        for (auto& line : lines) f << line << line_end;
+        return bool(f.flush());
+    }
+
+    size_t Header(const std::string& section) const {
+        size_t i = 0;
+        while (i < lines.size() && !lines[i].starts_with("[" + section + "]")) i++;
+        return i;
+    }
+
+    size_t End(size_t header) const {
+        size_t i = header + 1;
+        while (i < lines.size() && !lines[i].starts_with('[')) i++;
+        return i;
+    }
+
+    std::string* Find(const std::string& section, const std::string& key) {
+        size_t header = Header(section);
+        size_t end = End(header);
+        for (size_t i = header + 1; i < end; i++)
+            if (lines[i].substr(0, lines[i].find_first_of(" =")) == key) return &lines[i];
+        return nullptr;
+    }
+
+    void Set(const std::string& section, const std::string& key, const std::string& value) {
+        if (std::string* line = Find(section, key)) {
+            *line = line->substr(0, line->find('=') + 1) + " " + value;
+            return;
+        }
+        size_t header = Header(section);
+        if (header == lines.size()) lines.insert(lines.end(), {"", "[" + section + "]"});
+        header = Header(section);
+        // after the last entry, its = in the same column
+        size_t at = header + 1;
+        size_t column = 0;
+        for (size_t i = at; i < End(header); i++) {
+            size_t equals = lines[i].find('=');
+            if (equals == std::string::npos || lines[i].starts_with('#')) continue;
+            at = i + 1;
+            column = equals;
+        }
+        std::string name = key;
+        if (name.size() + 1 < column) name.resize(column - 1, ' ');
+        lines.insert(lines.begin() + std::ptrdiff_t(at), name + " = " + value);
+    }
+};
+
+std::vector<std::string> AddNames(ConfigFile& file, const std::string& section,
+                                  const std::map<std::string, uint32_t>& have,
+                                  const std::map<std::string, uint32_t>& scan) {
+    std::vector<std::string> added;
+    for (auto& [name, va] : scan) {
+        if (!va) continue;
+        auto own = have.find(name);
+        std::string* line = file.Find(section, name);
+        if (own != have.end() && !(line && line->ends_with(kNotFound))) {
+            if (own->second && own->second != va)
+                std::fprintf(stderr, "  kept %s = %s, the scan finds %s\n", name.c_str(), Address(own->second).c_str(),
+                             Address(va).c_str());
+            continue;
+        }
+        auto other = std::find_if(have.begin(), have.end(), [va = va](auto& h) { return h.second == va; });
+        if (other != have.end()) {
+            std::fprintf(stderr, "  not added: %s is at %s, which the config names %s\n", name.c_str(),
+                         Address(va).c_str(), other->first.c_str());
+            continue;
+        }
+        file.Set(section, name, Address(va));
+        std::fprintf(stderr, "  added %s = %s\n", name.c_str(), Address(va).c_str());
+        added.push_back(name);
+    }
+    return added;
+}
+
+int AddToConfig(const fs::path& path, const std::map<std::string, uint32_t>& symbols,
+                const std::map<std::string, uint32_t>& data, const std::map<std::string, std::string>& abi) {
+    Config cfg;
+    if (!LoadConfig(path, cfg)) return 1;
+    ConfigFile file(path);
+    std::vector<std::string> functions = AddNames(file, "symbols", cfg.symbols, symbols);
+    for (auto& name : functions)
+        if (abi.count(name) && !cfg.abi.count(name)) file.Set("abi", name, abi.at(name));
+    size_t added = functions.size() + AddNames(file, "data", cfg.data, data).size();
+    std::fprintf(stderr, "  %zu names added to %s\n", added, path.string().c_str());
+    return !added || file.Save(path) ? 0 : 1;
+}
+
 std::string Table(const std::map<std::string, uint32_t>& m) {
     std::vector<std::string> keys;
     size_t w = 0;
@@ -1053,11 +1169,8 @@ std::string Table(const std::map<std::string, uint32_t>& m) {
     }
     std::sort(keys.begin(), keys.end(), [](auto& a, auto& b) { return Lower(a) < Lower(b); });
     std::string s;
-    for (auto& k : keys) {
-        char b[16];
-        std::snprintf(b, sizeof b, m.at(k) ? "0x%06X" : "0", m.at(k));
-        s += k + std::string(w - k.size() + 1, ' ') + "= " + b + "\n";
-    }
+    for (auto& k : keys)
+        s += k + std::string(w - k.size() + 1, ' ') + "= " + (m.at(k) ? Address(m.at(k)) : kNotFound) + "\n";
     return s;
 }
 
@@ -1077,20 +1190,28 @@ std::vector<uint16_t> WantedBuilds(const xbe::Image& x) {
     return want;
 }
 
-// the signature folder for the image's library builds, empty after listing the available ones
+// the signature folder for the image's library builds, else the nearest build's, empty when there is none
 fs::path SignatureDir(const xbe::Image& x, const fs::path& xdk, uint16_t& build) {
-    for (auto b : WantedBuilds(x)) {
+    std::vector<uint16_t> want = WantedBuilds(x);
+    if (want.empty()) return {};
+    for (auto b : want) {
         if (!fs::exists(xdk / std::to_string(b) / "signatures.toml")) continue;
         build = b;
         return xdk / std::to_string(b);
     }
-    std::fprintf(stderr, "no signatures for these library builds; available:");
+    build = want[0];
+    fs::path nearest;
+    int away = INT_MAX;
     std::error_code ec;
-    for (auto& e : fs::directory_iterator(xdk, ec))
-        if (fs::exists(e.path() / "signatures.toml"))
-            std::fprintf(stderr, " %s", e.path().filename().string().c_str());
-    std::fprintf(stderr, "\n");
-    return {};
+    for (auto& e : fs::directory_iterator(xdk, ec)) {
+        int d = std::abs(std::atoi(e.path().filename().string().c_str()) - build);
+        if (d >= away || !fs::exists(e.path() / "signatures.toml")) continue;
+        away = d;
+        nearest = e.path();
+    }
+    std::fprintf(stderr, "  no signatures for build %u, using the nearest ones; it needs its own xdk/%u with a layout.toml\n",
+                 build, build);
+    return nearest;
 }
 
 // unique hits, and the nth of identical functions; several hits for one name are reported
@@ -1153,8 +1274,8 @@ bool LinkTimeCode(const xbe::Image& x) {
     return std::any_of(x.libraries.begin(), x.libraries.end(), [](auto& l) { return l.name.ends_with("LTCG"); });
 }
 
-// every signature file but own; the ones with argument locations were signed from link time code titles
-std::vector<SigFile> LinkTimeSets(const fs::path& xdk, const fs::path& own) {
+// every signature file but own
+std::vector<SigFile> OtherSets(const fs::path& xdk, const fs::path& own) {
     std::vector<fs::path> files;
     std::error_code ec;
     for (auto& e : fs::recursive_directory_iterator(xdk, ec))
@@ -1164,10 +1285,27 @@ std::vector<SigFile> LinkTimeSets(const fs::path& xdk, const fs::path& own) {
     std::vector<SigFile> sets;
     for (auto& p : files) {
         SigFile s;
-        auto moved = [](auto& e) { return !e.second.abi.empty(); };
-        if (LoadSigs(p, s) && std::any_of(s.symbols.begin(), s.symbols.end(), moved)) sets.push_back(s);
+        if (LoadSigs(p, s)) sets.push_back(s);
     }
     return sets;
+}
+
+// signed from a link time code title, which gives argument locations
+bool LinkTimeSet(const SigFile& s) {
+    return std::any_of(s.symbols.begin(), s.symbols.end(), [](auto& e) { return !e.second.abi.empty(); });
+}
+
+// data recipes of the functions another set found, the old ones count instructions of the signature just replaced
+void TakeRecipes(const SigFile& other, const std::set<std::string>& fresh, const std::map<std::string, uint32_t>& found,
+                 SigFile& sf) {
+    for (auto& [k, d] : sf.data) {
+        if (fresh.count(d.in)) d.in.clear();
+        auto it = other.data.find(k);
+        if (found.count(d.in) || it == other.data.end() || !fresh.count(it->second.in)) continue;
+        uint32_t id = d.xtlid;
+        d = it->second;
+        d.xtlid = id;
+    }
 }
 
 // Direct3D functions sf misses that another link time code set finds, their signatures and data recipes taken over
@@ -1189,15 +1327,7 @@ void FindByLinkTimeSet(const Image& img, SigFile other, SigFile& sf, std::map<st
         fresh.insert(k);
         if (!anchor) report.push_back("  " + k + " found by another link time code set at " + Hex(va));
     }
-    for (auto& [k, d] : sf.data) {
-        // the old recipe counts instructions of the signature just replaced
-        if (fresh.count(d.in)) d.in.clear();
-        auto it = other.data.find(k);
-        if (found.count(d.in) || it == other.data.end() || !fresh.count(it->second.in)) continue;
-        uint32_t id = d.xtlid;
-        d = it->second;
-        d.xtlid = id;
-    }
+    TakeRecipes(other, fresh, found, sf);
 }
 
 // every [symbols] name: its address found by bytes, else by .XTLID, else 0
@@ -1213,6 +1343,35 @@ std::map<std::string, uint32_t> NameSymbols(const Image& img, SigFile& sf,
                 report.push_back("  " + k + " found by .XTLID " + Hex(id));
             }
     return symbols;
+}
+
+// functions other builds share with this one: names still at 0, where the other builds' sets agree on a free address
+void FindByOtherBuilds(const Image& img, const std::vector<SigFile>& others, SigFile& sf,
+                       std::map<std::string, uint32_t>& found, std::map<std::string, uint32_t>& symbols,
+                       std::vector<std::string>& report) {
+    std::map<std::string, std::map<uint32_t, size_t>> places;  // by address, the first set that finds it there
+    for (size_t i = 0; i < others.size(); i++) {
+        SigFile other = others[i];
+        std::vector<std::string> unused;
+        for (auto& [k, va] : FindByBytes(img, other, unused))
+            if (other.symbols.count(k) && !symbols[k]) places[k].emplace(va, i);
+    }
+    std::map<uint32_t, int> claims;
+    for (auto& [k, va] : symbols) claims[va]++;
+    for (auto& [k, at] : places)
+        if (at.size() == 1) claims[at.begin()->first]++;
+    std::vector<std::set<std::string>> fresh(others.size());
+    std::string line;
+    for (auto& [k, at] : places) {
+        auto [va, set] = *at.begin();
+        if (at.size() != 1 || claims[va] != 1) continue;
+        sf.symbols[k] = others[set].symbols.at(k);
+        found[k] = symbols[k] = va;
+        fresh[set].insert(k);
+        line += " " + k;
+    }
+    for (size_t i = 0; i < others.size(); i++) TakeRecipes(others[i], fresh[i], found, sf);
+    if (!line.empty()) report.push_back("  found by other builds' signatures:" + line);
 }
 
 // Direct3D's table of render state setters, in state order; the empty one has no host version
@@ -1517,6 +1676,60 @@ uint32_t Partitions(const Image& img) {
     return parts;
 }
 
+// The game's name, from the xbe's certificate
+
+void AppendUtf8(std::string& s, uint16_t c) {
+    if (c < 0x80) {
+        s += char(c);
+    } else if (c < 0x800) {
+        s += char(0xC0 | c >> 6);
+        s += char(0x80 | (c & 0x3F));
+    } else {
+        s += char(0xE0 | c >> 12);
+        s += char(0x80 | (c >> 6 & 0x3F));
+        s += char(0x80 | (c & 0x3F));
+    }
+}
+
+std::string CertificateTitle(const xbe::Image& x) {
+    constexpr uint32_t kTitleOffset = 12;  // after the size, the date and the title id
+    constexpr uint32_t kTitleChars = 40;
+    size_t at = size_t(x.cert - x.base) + kTitleOffset;
+    std::string title;
+    if (at + kTitleChars * 2 > x.file.size()) return title;
+    for (uint32_t i = 0; i < kTitleChars; i++) {
+        uint16_t c = uint16_t(x.file[at + i * 2] | x.file[at + i * 2 + 1] << 8);
+        if (!c) break;
+        AppendUtf8(title, c);
+    }
+    return title;
+}
+
+// the title as the window shows it: no trademark signs, single spaces, nothing a quoted string has to escape
+std::string CleanTitle(std::string s) {
+    for (std::string mark : {"\u2122", "\u00AE", "\u00A9", "(TM)", "(R)", "(C)"})
+        for (size_t p = s.find(mark); p != std::string::npos; p = s.find(mark)) s.erase(p, mark.size());
+    std::string title;
+    for (char c : s) {
+        if (uint8_t(c) < ' ') c = ' ';
+        if (c == '"') c = '\'';
+        bool extra_space = c == ' ' && (title.empty() || title.back() == ' ');
+        if (c != '\\' && !extra_space) title += c;
+    }
+    if (title.ends_with(' ')) title.pop_back();
+    return title.empty() ? "Game" : title;
+}
+
+// letters and digits alone, as the exe, its DLL and the CMake target are named by it
+std::string ExeName(const std::string& title) {
+    std::string exe;
+    for (char c : title)
+        if (std::isalnum(uint8_t(c))) exe += c;
+    return exe.empty() ? "Game" : exe;
+}
+
+// Scan output
+
 std::string XbeTable(const fs::path& xbe_path, const xbe::Image& x, uint16_t build, const std::string& name,
                      uint32_t parts, const std::vector<std::string>& sections) {
     std::string s = "# Recompiler input for " + xbe_path.filename().string() + ", written by xbe_symbols\n\n[xbe]\n";
@@ -1547,6 +1760,20 @@ int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, con
     if (!img.Load(xbe_path)) return 1;
     auto& x = img.x;
     PrintLibraries(xbe_path, x);
+    // a config without [symbols] is the template's placeholder
+    bool written = false;
+    if (fs::exists(out)) {
+        std::optional<toml::table> config = ParseToml(out);
+        if (!config) return 1;
+        written = config->contains("symbols");
+        if (written && (*config)["xbe"]["entry"].value_or(int64_t(x.entry)) != int64_t(x.entry)) {
+            std::fprintf(stderr, "  %s was written for another xbe\n", out.string().c_str());
+            return 1;
+        }
+    }
+    std::string title = CleanTitle(CertificateTitle(x));
+    std::string dll = library.empty() ? ExeName(title) + ".dll" : library;
+    std::fprintf(stderr, "  named %s, %s\n", title.c_str(), dll.c_str());
 
     uint16_t build = 0;
     fs::path dir = SignatureDir(x, xdk, build);
@@ -1554,15 +1781,19 @@ int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, con
     SigFile sf;
     if (!LoadSigs(dir / "signatures.toml", sf)) return 1;
     std::fprintf(stderr, "  using %s\n", dir.string().c_str());
+    std::vector<SigFile> others = OtherSets(xdk, dir / "signatures.toml");
+    for (auto& s : others) sf.names.insert(s.names.begin(), s.names.end());
 
     auto sections = GuessCode(x);
     img.Sweep(sections);
     std::vector<std::string> report;
     std::map<std::string, uint32_t> found = FindByBytes(img, sf, report);
     if (LinkTimeCode(x))
-        for (auto& s : LinkTimeSets(xdk, dir / "signatures.toml")) FindByLinkTimeSet(img, s, sf, found, report);
+        for (auto& s : others)
+            if (LinkTimeSet(s)) FindByLinkTimeSet(img, s, sf, found, report);
     std::map<std::string, uint32_t> symbols = NameSymbols(img, sf, found, report);
     FindSetters(img, symbols, report);
+    FindByOtherBuilds(img, others, sf, found, symbols, report);
 
     // functions the bytes did not find: the unclaimed start whose constants are closest
     std::map<uint32_t, uint32_t> claimed = Claimed(sf, found, symbols);
@@ -1575,10 +1806,15 @@ int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, con
     std::map<std::string, std::string> abi = CheckConventions(img, bounds, sf, symbols, loose, report);
 
     std::map<std::string, uint32_t> data = ResolveData(img, sf, found, loose, report);
+    if (written) {
+        for (auto& r : report) std::fprintf(stderr, "%s\n", r.c_str());
+        return AddToConfig(out, symbols, data, abi);
+    }
     PrintScan(x, symbols, data, report);
 
     std::string s = XbeTable(xbe_path, x, build, name, Partitions(img), sections);
-    s += "library = \"" + library + "\"  # <exe>.dll, which the executable delay loads\n";
+    s += "title_name = \"" + title + "\"  # shown in the window and message boxes\n";
+    s += "library = \"" + dll + "\"  # <exe>.dll, which the executable delay loads\n";
     s += "\n# extra entry points\n[functions]\n";
     s += "\n# functions the host replaces or calls by name, 0 where the image has none\n[symbols]\n" + Table(symbols);
     s += "\n[data]\n" + Table(data);
@@ -1614,9 +1850,9 @@ int main(int argc, char** argv) {
         }
         return Sign(out, std::vector<fs::path>(a.begin() + 1, a.end()), sk);
     }
-    if (a.size() != 2 || library.empty()) {
+    if (a.size() != 2) {
         std::fprintf(stderr,
-                     "usage: xbe_symbols <game.xbe> <sdk>/xdk --library <exe>.dll [--out config/game.toml] [--name game]\n"
+                     "usage: xbe_symbols <game.xbe> <sdk>/xdk [--library <exe>.dll] [--out config/game.toml] [--name game]\n"
                      "       xbe_symbols --sign <config.toml>... --out signatures.toml [--skip name,...]\n");
         return 1;
     }

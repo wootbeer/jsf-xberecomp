@@ -107,6 +107,7 @@ public:
     Threaded(std::unique_ptr<Backend> inner, bool live, app::Renderer renderer)
         : inner_(std::move(inner)), live_(live), renderer_(renderer), ranges_(StateRanges()) {
         ring_ = mem::AllocSystem(kHeaderRing, 64);
+        mem::LeaveOut(kHeaderRing);
         cur_ = NewBatch();
         std::thread([this] { Run(); }).detach();
     }
@@ -225,6 +226,7 @@ public:
         auto t = Clock::now();
         Cmd c{Op::Present};
         c.a = capture;
+        c.f = app::FrameAspect();
         c.s1 = front;
         c.s1.header = Header(front.header);
         cur_->cmds.push_back(c);
@@ -623,6 +625,7 @@ private:
         State start;  // the state its first command found
         std::vector<Batch*> batches;
         Surface front;
+        float aspect = 4.0f / 3.0f;  // Cmd::f of its present
     };
 
     void Retire(Tape& t) {
@@ -636,7 +639,8 @@ private:
         Retire(played_);
     }
 
-    void PresentInner(const Surface& front) {
+    void PresentInner(const Surface& front, float aspect) {
+        g_shown_aspect = aspect;
         inner_->Present(front);
         inner_presents_++;
     }
@@ -653,17 +657,18 @@ private:
         if (capturing_ || g_capture) rate = 0;
         bool kept = keep_ && rate > 0;
         if (kept) {
-            if (playing_ && !played_shown_) PresentInner(played_.front);
+            if (playing_ && !played_shown_) PresentInner(played_.front, played_.aspect);
             played_shown_ = false;
             Retire(played_);
             std::swap(tape_, played_);
             played_.front = c.s1;
+            played_.aspect = c.f;
             replays_ = g_render_hooks->FrameKept(c.s1);
             Schedule(rate);
         } else {
             StopKeeping();
             if (c.a) g_capture = true;
-            PresentInner(c.s1);
+            PresentInner(c.s1, c.f);
             if (c.a) g_capture = false;  // a renderer already capturing leaves it
             frame_start_ = Clock::now();
         }
@@ -707,7 +712,7 @@ private:
         auto began = Clock::now();
         if (!replays_ || t > 0.98) {
             // the title's own picture, up until its next frame
-            PresentInner(played_.front);
+            PresentInner(played_.front, played_.aspect);
             playing_ = false;
             played_shown_ = true;
         } else if (budget_ >= replay_cost_) {
@@ -717,7 +722,7 @@ private:
             budget_ -= cost;
             replay_cost_ += (std::min<Clock::duration>(cost, kLongestFrame) - replay_cost_) / 8;
             while (Clock::now() < slot_) std::this_thread::yield();
-            PresentInner(played_.front);
+            PresentInner(played_.front, played_.aspect);
             g_render_hooks->EndReplay();
             played_shown_ = true;
         }

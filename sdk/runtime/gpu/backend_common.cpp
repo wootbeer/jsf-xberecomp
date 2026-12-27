@@ -66,6 +66,7 @@ constexpr float kEqualSlope = 1.0f / 16;  // of a console pixel, the console's p
 bool LooseEqual(const State& s, const Assembled& a, const TargetBase& ds) {
     bool tests = s.rs[kRsZEnable] && SimpleState(s, kMZFunc) == kZEqual && !SimpleState(s, kMZWriteEnable);
     bool program = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
+    if (program && ScreenPositions(s) && !ReadsViewportOffset(s.vs->program)) return false;  // see FixedKey::screen
     bool other_path = program ? !ds.program_depth && !ds.program_meshes.contains(a.mesh) : a.pretransformed;
     return tests && other_path;
 }
@@ -86,18 +87,19 @@ constexpr float kAlphaTestAlways = 7.0f;
 constexpr uint32_t kFogTableNone = 0;
 constexpr float kFogTableLinear = 3.0f;
 
-constexpr float kGlowBoxTexels = 3.0f;  // console texels across the box each wide tap averages
+constexpr float kShrinkBox = 3.0f;  // keeps the console glow chain's width and brightness
+constexpr float kBlurBox = 1.0f;    // a blur's taps are a console texel apart, their boxes meet
 
 void FillTexelConstants(int i, const TextureDesc& d, const StageInfo& stages, DrawConstants& c) {
     c.texsize[i][0] = float(d.width);
     c.texsize[i][1] = float(d.height);
     if (!stages.rt[i]) return;
     float k = stages.k[i];
-    // a 3 console texel box per tap keeps the console chain's glow width and brightness
     if (stages.wide[i] > 0) {
-        float n = std::ceil(kGlowBoxTexels * stages.wide[i] * 0.5f);
-        c.spread[i][0] = kGlowBoxTexels / (n * float(d.width) * k);
-        c.spread[i][1] = kGlowBoxTexels / (n * float(d.height) * k);
+        float box = stages.wide_box[i];
+        float n = std::ceil(box * stages.wide[i] * 0.5f);
+        c.spread[i][0] = box / (n * float(d.width) * k);
+        c.spread[i][1] = box / (n * float(d.height) * k);
         c.spread[i][2] = n;
     }
 }
@@ -229,6 +231,18 @@ constexpr uint32_t kPointY = 4;
 
 }  // namespace
 
+// Upscaled, plain taps skip the host texels between them and small lights come out as several copies
+float TapBox(const State& s, int stage, const TargetBase& t, const TargetBase& rt, uint32_t guest_w) {
+    if (t.gw > rt.gw || t.gh > rt.gh) return kShrinkBox;
+    bool same_size = t.gw == rt.gw && t.gh == rt.gh;
+    if (!same_size || t.gw >= guest_w) return 0;
+    // a blur reads its source through several stages, a copy through one
+    for (int i = 0; i < 4; i++) {
+        if (i != stage && s.textures[size_t(i)] == s.textures[size_t(stage)]) return kBlurBox;
+    }
+    return 0;
+}
+
 double PerfMs(PerfClock::time_point t) {
     return std::chrono::duration<double, std::milli>(PerfClock::now() - t).count();
 }
@@ -304,6 +318,8 @@ uint64_t MemSig(uint32_t data, uint32_t total) {
     }
     return sig;
 }
+
+uint64_t HashTexture(const TextureDesc& d) { return Hash(kernel::HostPtr(d.data), TotalSize(d)); }
 
 // MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
 bool Changed(const TargetBase& t) {
@@ -616,6 +632,23 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) 
     float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
     float full[16];
     MatMul(wvp, vpm, full);
+    if (ScreenPositions(s)) {
+        // GetProjectionViewportMatrix's, multiplied in the order the title does, for the same bits
+        float hw = v.w * 0.5f;
+        float hh = v.h * 0.5f;
+        float screen[16] = {hw, 0, 0, 0, 0, -hh, 0, 0, 0, 0, (v.max_z - v.min_z) * s.zscale, 0, hw + v.x, hh + v.y,
+                            v.min_z * s.zscale, 1};
+        const float* p = s.transforms[kTsProjection].data();
+        float w_scale = 1.0f / ProjectionWRange(p).far_w * s.zscale;
+        float projection[16];
+        MatMul(p, screen, projection);
+        for (float& f : projection) f *= w_scale;
+        MatMul(wv, projection, full);
+        // the fog depth is scaled with the rest
+        c.fog[0] *= w_scale;
+        c.fog[1] *= w_scale;
+        c.fog[2] /= w_scale;
+    }
     Transpose(full, c.wvp);
     Transpose(wv, c.wv);
     // normals take the inverse transpose of the upper 3x3
@@ -648,10 +681,11 @@ void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, 
         c.zparams[2] = units / s.zscale;
         return;
     }
-    WRange r = DrawWRange(s, sh.prog);
+    bool screen = sh.prog || (sh.fixed_transform && sh.fk.screen);  // clip w in buffer units
+    WRange r = DrawWRange(s, screen);
     c.zparams[0] = r.near_w / (r.far_w - r.near_w);
     c.zparams[1] = r.far_w;
-    c.zparams[2] = sh.prog ? units : units * r.far_w / s.zscale;
+    c.zparams[2] = screen ? units : units * r.far_w / s.zscale;
 }
 
 // A small draw whose every float2 input lies in 0..1: sprites, HUD pieces, text, full screen passes. The console's
@@ -830,6 +864,13 @@ void LogPerf() {
 // takes it out of the programs that add it themselves); render target reads move back that far (TexUv)
 float RenderTargetShift(const State&, const DrawShaders&, float target_scale) {
     return -0.5f * target_scale;
+}
+
+// At 640x480 a host pixel is a console pixel: without the console's half pixel, text would be read between its texels.
+// Upscaled it would only leave a gap at the left and top.
+float PixelOffset(const TargetBase& target, uint32_t guest_w, uint32_t guest_h) {
+    bool screen = target.gw == guest_w && target.gh == guest_h;
+    return screen && target.w == target.gw ? 0.5f : 0.0f;
 }
 
 // viewport covers the target, the guest viewport is in the shader; the scissor clips to it in w x h host pixels

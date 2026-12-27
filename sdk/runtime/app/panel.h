@@ -10,7 +10,7 @@ struct Pad;
 }
 
 // The settings panel on F10. A game turns it on with these in its GameInfo: ui = Draw, message = Message, pad = Pad.
-// Its own colours and tabs are given in GameInfo::init
+// Its own colours and tabs are given in GameInfo::init. The first start window uses the colours too
 namespace app::panel {
 
 void Draw(double fps);
@@ -32,6 +32,7 @@ struct Colors {
     ImVec4 tab_hovered{0.12f, 0.25f, 0.18f, 1.0f};
     ImVec4 button{0.06f, 0.14f, 0.10f, 1.0f};
     ImVec4 button_hovered{0.17f, 0.35f, 0.26f, 1.0f};
+    ImVec4 selected_text{};  // on the selected colour, left out it's text and the open tab's is heading
 };
 void SetColors(const Colors& colors);
 const Colors& GetColors();
@@ -60,10 +61,12 @@ struct MenuRow {
     std::string value;
 };
 std::vector<MenuRow> SettingsRows();
-void StepSettingsRow(const std::string& label, int step);  // -1 or 1. The display rows apply at once
+void StepSettingsRow(const std::string& label, int step);  // -1 or 1. Rows that wait for Apply on F10 apply at once
 
 // What a tab draws with
 
+const ImVec4& TextOn(bool selected);  // the text colour, on the selected colour or not
+bool ItemFocused();  // ImGui::IsItemFocused, false while the mouse is used
 void Section(const char* title);
 int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, else 0
 bool ButtonRow(const char* label);                    // true when picked

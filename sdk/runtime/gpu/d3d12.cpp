@@ -164,9 +164,7 @@ struct Target : TargetBase {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     ComPtr<ID3D12Resource> fb;  // copy read by draws that sample the target they render to
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
-    uint64_t written = 0;  // the renderer's write count when last drawn or cleared
     uint32_t samples = 1;  // above 1 on the screen sized targets under MSAA
-    float wscale = 0;      // a depth target's zparams.x from the last w buffer draw that wrote it, 0 when none has
 };
 
 constexpr uint32_t kNoView = ~0u;
@@ -384,7 +382,6 @@ private:
     ID3D12Resource* BindTargetMips(const TextureDesc& d, Target& t, D3D12_SHADER_RESOURCE_VIEW_DESC& sv);
     bool CreateTargetMips(TargetMips& m, const Target& t, uint32_t levels);
     void ReleaseTargetMips(TargetMips& m);
-    bool StaleTexture(const State& s, int stage, const TextureDesc& d);
     ID3D12Resource* BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                      DrawTextures& stages);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
@@ -1245,6 +1242,7 @@ void D3D12Backend::UploadTarget(Target& t, const Surface& s) {
     float mul = 1 / t.range;
     Blit(tex.Get(), kBgra, uv, {.alpha = true, .mul = mul, .rtv = t.fmt, .over = over}, t.samples);
     CurrentFrame().garbage.push_back(tex);
+    t.written = ++writes_;
     t.epoch = DirtyEpoch(t.data);
     t.sig = MemSig(t.data, t.bytes);
 }
@@ -1794,11 +1792,12 @@ ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const
         UploadTarget(t, su);
     }
     info.kind = kTex2D;
-    // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost
     Target* rt = FindTarget(s.rt, false);
     float k = float(t.w) / (t.gw * stages.k[stage]);
-    if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
+    float tap_box = rt && rt != &t ? TapBox(s, stage, t, *rt, guest_w_) : 0.0f;
+    if (!t.depth && box && k > kUpscaledMin && tap_box > 0) {
         stages.wide[stage] = k;
+        stages.wide_box[stage] = tap_box;
         info.flags |= kTexWide;
     }
     if (hooks_) hooks_->Sampled(d, &t, 0, info);
@@ -1850,35 +1849,24 @@ bool D3D12Backend::CreateTargetMips(TargetMips& m, const Target& t, uint32_t lev
 // the console keeps a texture's levels in one block and a title may draw each as a surface: the host has a target
 // per level, so the draw reads a texture they are all blitted into. Null when level 1 was never drawn
 ID3D12Resource* D3D12Backend::BindTargetMips(const TextureDesc& d, Target& t, D3D12_SHADER_RESOURCE_VIEW_DESC& sv) {
-    constexpr uint32_t kMaxLevels = 16;
-    Target* level[kMaxLevels] = {&t};
-    uint32_t levels = 1;
-    uint64_t newest = t.written;
-    // the host texture has no level past its last halving
-    while (levels < std::min(d.levels, kMaxLevels) && std::max(t.w, t.h) >> levels) {
-        uint32_t gw = std::max(d.width >> levels, 1u);
-        uint32_t gh = std::max(d.height >> levels, 1u);
-        auto it = targets_.find(SizedTargetKey(d.data + LevelOffset(d, levels), false, gw, gh));
-        if (it == targets_.end() || it->second.fmt != t.fmt) break;
-        newest = std::max(newest, it->second.written);
-        level[levels++] = &it->second;
-    }
+    DrawnLevels<Target> drawn = FindDrawnLevels(targets_, d, t);
+    uint32_t levels = drawn.count;
     if (levels == 1) return nullptr;
     TargetMips& m = target_mips_[d.data];
     if (m.res && (m.w != t.w || m.h != t.h || m.fmt != t.fmt || m.views.size() != levels)) ReleaseTargetMips(m);
     if (!m.res && !CreateTargetMips(m, t, levels)) return nullptr;
-    if (m.written != newest) {
+    if (m.written != drawn.newest) {
         const float whole[4] = {0, 0, 1, 1};
         Transition(m.res.Get(), m.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         for (uint32_t l = 0; l < levels; l++) {
-            Target& src = *level[l];
+            Target& src = *drawn.level[l];
             Readable r = ReadableResource(src);
             if (!r.res) return nullptr;
             Transition(r.res, *r.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             SetBlitTarget(Cpu(rtv_heap_.Get(), m.views[l], rtv_inc_), std::max(m.w >> l, 1u), std::max(m.h >> l, 1u));
             Blit(r.res, src.fmt, whole, BlitOptions{.alpha = true, .rtv = m.fmt});
         }
-        m.written = newest;
+        m.written = drawn.newest;
     }
     Transition(m.res.Get(), m.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     sv.Texture2D.MipLevels = levels;
@@ -2067,7 +2055,7 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
             g_perf.texups++;
             g_perf.texup_bytes += total;
             tx.sig = sig;
-            tx.whole = Hash(p, total);
+            tx.whole = HashTexture(d);
             UploadTexture(tx, d, fi, p, colours, same);
             tx.pack_gen = 0;
         }
@@ -2157,18 +2145,9 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     bool box = true;
     if (hooks_) hooks_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
-    bool flat = !d.cube && d.depth == 1;
-    // 32 bit colour over a depth buffer's memory reads its words; its key may carry sizes and the hooks' bits
-    Target* z = nullptr;
-    if (!fi.depth && !fi.swizzled && fi.bits == 32 && flat) {
-        for (auto& [key, t] : targets_) {
-            if (!t.depth || t.data != d.data || !t.written || (z && z->written > t.written)) continue;
-            // locked since: titles load pictures over a depth buffer they have done with
-            if (DirtyEpoch(t.data) <= t.epoch) z = &t;
-        }
-    }
+    Target* z = FindDepthWords(targets_, d, fi);
     // the memory holds whichever was written last
-    bool colour = tit != targets_.end() && flat && !fi.compressed;
+    bool colour = tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed;
     if (colour && !(z && z->written > tit->second.written)) {
         return BindTargetTexture(s, stage, d, tit->second, box, stages);
     }
@@ -2317,7 +2296,8 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillCombinerConstants(s, c);
     FillDepthConstants(s, sh, k, c);
     bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
-    float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) : 0.0f;
+    float offset = PixelOffset(bound_rt_ ? *bound_rt_ : *bound_ds_, guest_w_, guest_h_);
+    float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) + offset : 0.0f;
     FillTextureConstants(s, stages, rt_shift, c);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
@@ -2336,15 +2316,6 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     binds_.dc = last_dc_gpu_;
 }
 
-// guest memory no longer holds the bytes uploaded: the change check missed a write
-bool D3D12Backend::StaleTexture(const State& s, int stage, const TextureDesc& d) {
-    StagePalette palette;
-    ReadStagePalette(s, stage, d, palette);
-    auto it = textures_.find(uint64_t(palette.va | d.sign) << 32 | d.data);
-    if (it == textures_.end() || !it->second.whole) return false;
-    return Hash(kernel::HostPtr(d.data), TotalSize(d)) != it->second.whole;
-}
-
 void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
     for (int i = 0; i < 4; i++) {
         ID3D12Resource* res = stages.res[i];
@@ -2354,7 +2325,7 @@ void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
         fprintf(cap_.file, " | t%d %08X fmt %X %ux%u%s%s", i, d.data, d.format, d.width, d.height,
                 tg ? " target" : "", res ? "" : " unbound");
         if (res) fprintf(cap_.file, " mips %u", stages.sv[i].Texture2D.MipLevels);
-        if (res && !tg && StaleTexture(s, i, d)) fprintf(cap_.file, " stale");
+        if (res && !stages.rt[i] && StaleTexture(textures_, s, i, d)) fprintf(cap_.file, " stale");
         if (res && !tg && stages.info[i].kind == kTex2D && cap_.seen.insert(d.data).second) {
             cap_tex_.push_back({res, stages.sv[i].Format, d.data, d.width, d.height});
         }
@@ -2405,7 +2376,8 @@ void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a
 void D3D12Backend::SetViewportScissor(const State& s, uint32_t gw) {
     float W = float(bound_rt_ ? bound_rt_->w : bound_ds_->w);
     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
-    float view[4] = {0, 0, W, H};
+    float offset = PixelOffset(bound_rt_ ? *bound_rt_ : *bound_ds_, guest_w_, guest_h_);
+    float view[4] = {offset, offset, W, H};
     D3D12_RECT rect = ViewportScissorRect(s, gw, W, H);
     if (hooks_) hooks_->Viewport(s, bound_rt_ ? *bound_rt_ : *bound_ds_, view, rect);
     D3D12_VIEWPORT vp{view[0], view[1], view[2], view[3], 0, 1};
@@ -2935,7 +2907,7 @@ void D3D12Backend::UploadGammaRamp() {
 }
 
 void D3D12Backend::BlitFrame(Pic& shown) {
-    float aspect = app::FrameAspect();
+    float aspect = g_shown_aspect;
     float w = float(bb_w_);
     float h = float(bb_h_);
     float vw = std::min(w, h * aspect);

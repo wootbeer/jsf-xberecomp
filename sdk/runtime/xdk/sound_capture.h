@@ -1,12 +1,15 @@
 #pragma once
-// F4's sound capture, a folder in captures: calls.txt lists every DirectSound call with its values, mix.wav is the mix
-// as it was heard, and sound.capture dropped on the executable is mixed again by that build
+// F4's sound capture, a folder in captures: calls.txt lists every DirectSound call with its values, its answer and the
+// guest code that made it, voices.txt how each sound was played, sounds holds their samples, bins each mix bin before
+// the effects and their levels, mix.wav is the mix as it was heard, threads.txt and memory.bin are the guest at the
+// start, and sound.capture dropped on the executable is mixed again by that build
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -52,12 +55,18 @@ struct Record {
 };
 Call ReadCall(const Record& r);  // its name points into the record
 
-// 48 kHz float: 5.1, or the stereo a two channel output plays
+// 8 or 16 bit PCM
+void WriteWav(const std::filesystem::path& file, uint32_t channels, uint32_t rate, uint32_t bits,
+              std::span<const std::byte> samples);
+
+// 48 kHz float: 5.1, the stereo a two channel output plays, or one mix bin
 class WavFile {
 public:
     ~WavFile() { Close(); }
     bool Open(const std::filesystem::path& file, bool surround);
     void Add(const float* mix, uint32_t frames);  // audio::kChannels interleaved
+    bool OpenBin(const std::filesystem::path& file, uint32_t silence);  // frames of it first
+    void AddBin(const float* samples, uint32_t frames);
     void Close();
 
 private:
@@ -72,16 +81,17 @@ class Capture {
 public:
     using Bytes = std::span<const std::byte>;
     explicit operator bool() const { return file_ != nullptr; }
+    const std::filesystem::path& Folder() const { return dir_; }
     void Start(bool surround);
     void Stop();
     void Add(const Call& call);
+    void Print(const Call& call, std::optional<uint32_t> result = {});  // to calls.txt, once the call is over
     void Keep(uint32_t at, uint32_t bytes);  // guest memory, the pages that changed since they were last kept
     void Write(RecordKind kind, uint32_t at, Bytes first = {}, Bytes second = {});
     void AddBlock(const float* mix, uint32_t frames);
 
 private:
     uint32_t Now() const;
-    void Print(const Call& call);
     std::FILE* file_ = nullptr;
     std::FILE* calls_ = nullptr;
     WavFile wav_;

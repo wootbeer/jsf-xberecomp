@@ -17,7 +17,7 @@ struct TexInfo {
     uint8_t flags = 0;   // kTexWide, kTexTarget; bits 0 and 1 are a backend extension's
 };
 enum : uint8_t {
-    kTexWide = 4,    // an upscaled target shrunk by the pass: each tap averaged over console texels
+    kTexWide = 4,    // an upscaled target shrunk or blurred by the pass: each tap averaged over console texels
     kTexTarget = 8,  // a render target, read where the console's pixel offset puts it (DrawConstants::rtshift)
     kTexSign = 16,   // times TextureDesc::sign, bits 4 to 7
 };
@@ -33,6 +33,7 @@ struct PixelKey {
     uint32_t alphakill = 0;  // bit per stage
     uint32_t flat = 0, two_sided = 0;
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
+    uint32_t cutout = 0;     // fixed function: bit per stage whose filtered colour is taken from opaque texels alone
     uint32_t quad = 0;       // a screen quad: QuadHlsl
     uint32_t alphatest = 0;  // alpha test on: only then may the shader discard, which turns off early depth tests
     uint32_t variant = 0;    // ShaderHooks::PixelVariant
@@ -55,9 +56,11 @@ struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
                            // diffuse, specular, ambient, emissive (material when the vertex lacks that colour)
     uint32_t types = 0;    // D3DLIGHTTYPE per light, 2 bits each, 0 off
+    uint32_t screen = 0;   // positions as programs on GetProjectionViewportMatrix compute them, so EQUAL passes match
     uint32_t tex[4] = {};  // per stage: coordinate set, texgen at bit 4, D3DTTFF count at bit 8, projected bit 11, set size at bit 12
 };
 FixedKey MakeFixedKey(const State& s);
+bool ScreenPositions(const State& s);  // FixedKey::screen
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {});
 std::string PixelHlsl(const PixelKey& k);
 // a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled

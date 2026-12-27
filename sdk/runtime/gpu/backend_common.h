@@ -12,6 +12,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -176,7 +177,8 @@ struct StageInfo {
     TexInfo info[4];
     bool rt[4] = {};            // stage samples a render target
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
-    float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
+    float wide[4] = {};         // kTexWide: host texels per console texel of the target, 0 otherwise
+    float wide_box[4] = {};     // kTexWide: console texels across the box each tap averages
 };
 
 // a smaller depth surface's console size, above the address bits
@@ -251,6 +253,16 @@ uint32_t GuestPitch(uint32_t width);
 uint32_t SimpleState(const State& s, uint32_t method);
 TexKind TextureKind(const TextureDesc& d);
 void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePalette& palette);
+uint64_t HashTexture(const TextureDesc& d);  // of every byte in guest memory
+// for the capture: guest memory no longer holds the bytes uploaded, the change check missed a write.
+// textures: a renderer's, by data address with the palette's above
+template <class Textures>
+bool StaleTexture(const Textures& textures, const State& s, int stage, const TextureDesc& d) {
+    StagePalette palette;
+    ReadStagePalette(s, stage, d, palette);
+    auto it = textures.find(uint64_t(palette.va | d.sign) << 32 | d.data);
+    return it != textures.end() && it->second.whole && HashTexture(d) != it->second.whole;
+}
 
 // targets
 uint64_t MemSig(uint32_t data, uint32_t total);
@@ -264,6 +276,40 @@ bool LatchCpuWrite(TargetBase& t);
 bool LatchTargetWrite(WriteLatch& latch, TargetBase& t);
 std::vector<uint8_t> LatchCpuChanges(TargetBase& t);
 uint64_t TargetMapKey(uint32_t data, bool depth);
+// the depth target whose words a 32 bit colour texture over its memory reads, the last written there; null for none.
+// targets: a renderer's, whose keys may carry sizes and the hooks' bits
+template <class Targets>
+auto* FindDepthWords(Targets& targets, const TextureDesc& d, const FormatInfo& fi) {
+    typename Targets::mapped_type* z = nullptr;
+    if (fi.depth || fi.swizzled || fi.bits != 32 || d.cube || d.depth != 1) return z;
+    for (auto& [key, t] : targets) {
+        if (!t.depth || t.data != d.data || !t.written || (z && z->written > t.written)) continue;
+        // locked since: titles load pictures over a depth buffer they have done with
+        if (DirtyEpoch(t.data) <= t.epoch) z = &t;
+    }
+    return z;
+}
+// a texture's levels drawn one by one as surfaces, each a target of its own, level 0 first
+constexpr uint32_t kDrawnLevelsMax = 16;
+template <class Target>
+struct DrawnLevels {
+    Target* level[kDrawnLevelsMax] = {};
+    uint32_t count = 0;
+    uint64_t newest = 0;  // the last write of any
+};
+// those of d, whose level 0 is t; only that one when level 1 was never drawn
+template <class Targets, class Target>
+DrawnLevels<Target> FindDrawnLevels(Targets& targets, const TextureDesc& d, Target& t) {
+    DrawnLevels<Target> out{.level = {&t}, .count = 1, .newest = t.written};
+    // the host texture has no level past its last halving
+    while (out.count < std::min(d.levels, kDrawnLevelsMax) && std::max(t.w, t.h) >> out.count) {
+        auto it = targets.find(TargetMapKey(d.data + LevelOffset(d, out.count), false));
+        if (it == targets.end() || it->second.fmt != t.fmt) break;
+        out.newest = std::max(out.newest, it->second.written);
+        out.level[out.count++] = &it->second;
+    }
+    return out;
+}
 RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
 RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
 
@@ -290,6 +336,9 @@ D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a);
 bool SpriteOnStage3(const State& s, uint32_t prim);
 State SpriteStageZero(const State& s);
 
+// console texels across the box each tap on target t averages in a pass into rt, 0 for a plain tap
+float TapBox(const State& s, int stage, const TargetBase& t, const TargetBase& rt, uint32_t guest_w);
+
 // draw constants
 void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c);
 void FillFogConstants(const State& s, bool vertex_program, DrawConstants& c);
@@ -297,6 +346,8 @@ void FillCombinerConstants(const State& s, DrawConstants& c);
 void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, DrawConstants& c);
 // target_scale: host pixels per console pixel of the bound target
 float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scale);
+// host pixels a draw into the target moves right and down
+float PixelOffset(const TargetBase& target, uint32_t guest_w, uint32_t guest_h);
 // rt_shift: RenderTargetShift, for the stages that read a target
 void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c);
 void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c);

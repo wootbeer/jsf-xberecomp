@@ -143,6 +143,14 @@ bool InCode(uint32_t va);  // cpu/dispatch.cpp
 #define SYM_D3DDevice_UpdateOverlay FFFFFE15
 #define HAS_D3DDevice_UpdateOverlay 0
 #endif
+#ifndef SYM_D3DDevice_SetVertexShaderInput
+#define SYM_D3DDevice_SetVertexShaderInput FFFFFE17
+#define HAS_D3DDevice_SetVertexShaderInput 0
+#endif
+#ifndef SYM_CMiniport_LoadGammaRamp
+#define SYM_CMiniport_LoadGammaRamp FFFFFE18
+#define HAS_CMiniport_LoadGammaRamp 0
+#endif
 #ifndef SYM_D3D_UpdateProjectionViewport
 #define SYM_D3D_UpdateProjectionViewport FFFFFE16
 #define HAS_D3D_UpdateProjectionViewport 0
@@ -177,6 +185,16 @@ constexpr uint32_t kStageStates = XDK_TextureState_Stage, kStreamSize = XDK_Stre
 gpu::State g_state;
 std::unique_ptr<gpu::Backend> g_backend;
 std::recursive_mutex g_lock;
+
+// SetVertexShaderInput's streams and inputs, which draws take in place of SetStreamSource's and the bound shader's
+struct VertexInput {
+    bool on = false;
+    decltype(gpu::State::streams) streams{};
+    gpu::VertexShader layout;                  // the inputs alone
+    std::shared_ptr<gpu::VertexShader> bound;  // the shader the draws have bound
+    std::shared_ptr<gpu::VertexShader> made;   // its program reading layout
+};
+VertexInput g_vertex_input;
 
 // every write to g_state.simple goes through here or marks it
 void SetSimple(uint32_t method, uint32_t v) {
@@ -314,7 +332,23 @@ uint32_t HostTss(uint32_t guest) {
     return guest < XDK_TextureState_Sampler ? guest + gpu::kTssColorOp : guest - XDK_TextureState_Sampler;
 }
 
+// D3D_RenderState's complex states as last read or written here
+std::array<uint32_t, gpu::kRsMax - gpu::kRsComplexFirst> g_library_rs{};
+
+// a complex state the array holds a new value for came from a setter link time code inlined in the title
+void SyncComplex(bool take) {
+    for (uint32_t i = 0; i < g_library_rs.size(); i++) {
+        uint32_t guest = GuestRs(gpu::kRsComplexFirst + i);
+        if (guest == kNoState) continue;
+        uint32_t value = R32(kRenderState + guest * 4);
+        if (value == g_library_rs[i]) continue;
+        g_library_rs[i] = value;
+        if (take) g_state.rs[gpu::kRsComplexFirst + i] = value;
+    }
+}
+
 void SyncDeferred() {
+    SyncComplex(true);
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) {
         uint32_t g = GuestRs(i);
@@ -357,7 +391,9 @@ void UpdateViewportConstants() {
 void SetComplex(uint32_t rs, uint32_t v) {
     g_state.rs[rs] = v;
     uint32_t g = GuestRs(rs);
-    if (g != kNoState) W32(kRenderState + g * 4, v);
+    if (g == kNoState) return;
+    W32(kRenderState + g * 4, v);
+    if (rs >= gpu::kRsComplexFirst) g_library_rs[rs - gpu::kRsComplexFirst] = v;
 }
 
 // kept in the library's array too: titles compare with it and skip a state that already matches
@@ -385,6 +421,7 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
     g_ms_y = std::max<uint32_t>(ms & 0xF, 1);
     LOGI("d3d: %s %ux%u format %X buffers %u depth %u format %X interval %X flags %X", caller, w, h, fmt, count,
          auto_depth, depth_fmt, interval, R32(pp + 0x28));
+    SetComplex(gpu::kRsPresentationInterval, interval);  // titles change it through this state later
     uint32_t color_fmt = gpu::LinearColorFormat(fmt);
     uint32_t zf = auto_depth ? gpu::LinearDepthFormat(depth_fmt) : 0;
     // surfaces of the same shape are kept: a title wraps their memory in textures of its own across a Reset
@@ -497,6 +534,8 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     W32(kDevicePtr, kDevice);
     ScratchPush();
     g_state = gpu::State{};
+    SyncComplex(false);
+    g_vertex_input = {};
     gpu::MarkAllSimple();
     gpu::g_simple_tracked = true;
     SetFrameBuffers("CreateDevice", a[4]);
@@ -800,6 +839,13 @@ HLE_STDCALL(D3DDevice_SetGammaRamp, 2) {
     return 0;
 }
 
+// (miniport, ramp): the vertical blank's own load, which an inlined SetGammaRamp may call at once
+HLE_STDCALL(CMiniport_LoadGammaRamp, 2) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_backend) g_backend->SetGamma(static_cast<const uint8_t*>(HostPtr(a[1])));
+    return 0;
+}
+
 // targets and presentation
 
 namespace {
@@ -873,6 +919,15 @@ HLE_STDCALL(D3DDevice_GetDepthStencilSurface, 1) {
 
 namespace {
 std::atomic<uint32_t> g_presents{0};
+
+// the frame rate the title's presentation interval gives on the console's 60 Hz
+uint32_t TitleRate() {
+    constexpr uint32_t kTwo = 2;    // D3DPRESENT_INTERVAL_TWO, a bit
+    constexpr uint32_t kThree = 4;  // D3DPRESENT_INTERVAL_THREE, a bit
+    uint32_t interval = g_state.rs[gpu::kRsPresentationInterval];
+    if (interval & kThree) return 20;
+    return interval & kTwo ? 30 : 60;
+}
 }  // namespace
 
 static uint32_t SwapFrame() {
@@ -903,7 +958,7 @@ static uint32_t SwapFrame() {
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
     // the overlay covers the frame buffer while it is on
     if (g_backend) g_backend->Present(SurfaceOf(g_overlay_on ? g_overlay : g_buffers[1]));
-    app::Pace();
+    app::Pace(TitleRate());
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
     for (uint32_t i = g_buffer_count - 1; i > 0; i--) {
@@ -1088,6 +1143,7 @@ float ProjectionFarW(const float* m) {
 // their own vertex programs' screen transform
 HLE_STDCALL(D3DDevice_GetProjectionViewportMatrix, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_state.reads_viewport_matrix = 1;
     const auto& v = g_state.viewport;
     float hw = v.w * 0.5f;
     float hh = v.h * 0.5f;
@@ -1227,12 +1283,14 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
         for (uint32_t i = 0; i < n * 4; i++) vs->program.push_back(R32(func + 4 + i * 4));
     }
     gpu::ParseDeclaration(*vs);
-    // guest object fields titles read: DOOM 3 sizes its program slots from the instruction count
+    // guest object fields titles read: they size their program slots from the instruction count
     constexpr uint32_t kObjectRefs = 0x0;
     constexpr uint32_t kObjectInstructions = 0x8;
-    uint32_t rec = mem::AllocSystem(16, 16);
+    constexpr uint32_t kObjectInstructions3911 = 0x10;
+    uint32_t rec = mem::AllocSystem(32, 16);
     W32(rec + kObjectRefs, 1);
     W32(rec + kObjectInstructions, uint32_t(vs->program.size() / 4));
+    W32(rec + kObjectInstructions3911, uint32_t(vs->program.size() / 4));
     vs->handle = rec | 1;
     g_vs[vs->handle] = vs;
     W32(out, vs->handle);
@@ -1417,7 +1475,17 @@ void ApplyShaderInputs(uint32_t handle, gpu::VertexShader& vs) {
     vs.stream_stride = it->second->stream_stride;
 }
 
-// one shader object per program and input layout; handle 0 keeps the bound shader's inputs
+// one shader object per program and input layout
+std::shared_ptr<gpu::VertexShader> KeptShader(gpu::VertexShader vs) {
+    uint64_t key = gpu::Hash(vs.program.data(), vs.program.size() * 4);
+    key = gpu::Hash(vs.inputs.data(), sizeof(vs.inputs), key);
+    key = gpu::Hash(vs.stream_stride.data(), sizeof(vs.stream_stride), key);
+    auto& kept = g_selected[key];
+    if (!kept) kept = std::make_shared<gpu::VertexShader>(std::move(vs));
+    return kept;
+}
+
+// the program at a slot; handle 0 keeps the bound shader's inputs
 std::shared_ptr<gpu::VertexShader> SelectedShader(uint32_t handle, uint32_t slot) {
     gpu::VertexShader vs;
     vs.program = ProgramAt(slot);
@@ -1428,12 +1496,21 @@ std::shared_ptr<gpu::VertexShader> SelectedShader(uint32_t handle, uint32_t slot
         vs.inputs = g_state.vs->inputs;
         vs.stream_stride = g_state.vs->stream_stride;
     }
-    uint64_t key = gpu::Hash(vs.program.data(), vs.program.size() * 4);
-    key = gpu::Hash(vs.inputs.data(), sizeof(vs.inputs), key);
-    key = gpu::Hash(vs.stream_stride.data(), sizeof(vs.stream_stride), key);
-    auto& kept = g_selected[key];
-    if (!kept) kept = std::make_shared<gpu::VertexShader>(std::move(vs));
-    return kept;
+    return KeptShader(std::move(vs));
+}
+
+// the bound shader's program with SetVertexShaderInput's layout, looked up again when either changes
+std::shared_ptr<gpu::VertexShader> InputShader() {
+    std::shared_ptr<gpu::VertexShader> bound = g_state.vs_handle & 1 ? g_state.vs : nullptr;
+    if (g_vertex_input.made && g_vertex_input.bound == bound) return g_vertex_input.made;
+    gpu::VertexShader vs = g_vertex_input.layout;
+    if (bound) {
+        vs.program = bound->program;
+        vs.program_type = bound->program_type;
+    }
+    g_vertex_input.bound = bound;
+    g_vertex_input.made = KeptShader(std::move(vs));
+    return g_vertex_input.made;
 }
 }  // namespace
 
@@ -1470,6 +1547,36 @@ HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
     if (handle) g_state.vs_handle = handle;
     return 0;
 }
+
+// D3DSTREAM_INPUT
+constexpr uint32_t kStreamInputBuffer = 0;
+constexpr uint32_t kStreamInputStride = 4;
+constexpr uint32_t kStreamInputOffset = 8;
+constexpr uint32_t kStreamInputBytes = 12;
+
+// (handle, count, stream inputs): draws read these streams with the handle's inputs until a call with handle 0
+HLE_STDCALL(D3DDevice_SetVertexShaderInput, 3) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));  // primitives pushed before it keep the old inputs
+    uint32_t handle = a[0];
+    uint32_t count = handle ? std::min(a[1], kInputRegisters) : 0;
+    auto old = g_vertex_input.streams;
+    g_vertex_input = {};
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t input = a[2] + i * kStreamInputBytes;
+        gpu::State::Stream& stream = g_vertex_input.streams[i];
+        stream.vb = R32(input + kStreamInputBuffer);
+        stream.stride = R32(input + kStreamInputStride);
+        stream.offset = R32(input + kStreamInputOffset);
+        AddRef(ctx, stream.vb);
+    }
+    for (const auto& stream : old) Release(ctx, stream.vb);
+    if (!handle) return 0;
+    g_vertex_input.on = true;
+    ApplyShaderInputs(handle, g_vertex_input.layout);
+    return 0;
+}
+
 HLE_STDCALL(D3DDevice_SetShaderConstantMode, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_own_constants = a[0] & 0x10;  // D3DSCM_NORESERVEDCONSTANTS
@@ -1566,12 +1673,32 @@ struct HookedDraw {
     }
     bool kept = true;
 };
+
+// a vertex buffer draw takes SetVertexShaderInput's streams and inputs, put back as this goes
+struct InputDraw {
+    InputDraw() {
+        if (!g_vertex_input.on) return;
+        vs = std::exchange(g_state.vs, InputShader());
+        handle = std::exchange(g_state.vs_handle, g_state.vs_handle | 1);
+        streams = std::exchange(g_state.streams, g_vertex_input.streams);
+    }
+    ~InputDraw() {
+        if (!g_vertex_input.on) return;
+        g_state.vs = std::move(vs);
+        g_state.vs_handle = handle;
+        g_state.streams = streams;
+    }
+    std::shared_ptr<gpu::VertexShader> vs;
+    uint32_t handle = 0;
+    decltype(gpu::State::streams) streams{};
+};
 }  // namespace
 
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
+    InputDraw input;
     HookedDraw draw(a[0], a[1], a[2], nullptr);
     if (g_backend && draw.kept) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
@@ -1582,6 +1709,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     Walk(Dev(kDevPush));
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
+    InputDraw input;
     HookedDraw draw(a[0], 0, a[1], indices);
     if (g_backend && draw.kept) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
@@ -1597,6 +1725,7 @@ uint32_t g_up_ring = 0, g_up_pos = 0, g_up_header = 0, g_up_fence[2] = {};
 uint32_t UpVertices(const void* src, uint32_t bytes) {
     if (!g_up_ring) {
         g_up_ring = mem::AllocContiguous(kUpRing, 0, 0xFFFFFFFF, 0x1000);
+        mem::LeaveOut(kUpRing);
         g_up_header = mem::AllocSystem(20);
         std::memset(HostPtr(g_up_header), 0, 20);
         W32(g_up_header, 1);  // a vertex buffer, one reference
@@ -1659,6 +1788,8 @@ namespace {
 uint32_t g_im_prim = 0, g_im_mask = 0;  // open primitive, slots it wrote
 float* const g_im_attr = g_state.attr[0].data();  // 16 slots of x y z w, kept after the primitive
 std::vector<float> g_im_vertices;       // every slot per vertex
+std::vector<uint32_t> g_im_array;       // or whole vertices in the bound format
+constexpr uint32_t kInlineArray = 0x1818;
 
 // visibility tests: depth passing pixels are counted while enabled, a report gets the count since the clear,
 // at a physical address in the first 16 MB
@@ -1668,6 +1799,19 @@ void ApplyVisibilityMethod(uint32_t m, uint32_t v) {
     if (!g_backend) return;
     if (m == gpu::kMClearReport) g_backend->ClearReport();
     if (m == gpu::kMGetReport) g_backend->GetReport(mem::VirtualFromPhysical(v & kReportAddressMask));
+}
+
+// a primitive whose vertices came as an inline array, in the bound vertex format
+void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
+    InputDraw input;
+    uint32_t stride = VertexBytes();
+    uint32_t bytes = uint32_t(vertices.size()) * 4;
+    if (stride && bytes % stride == 0) {
+        DrawUp(prim, bytes / stride, vertices.data(), stride);
+        return;
+    }
+    LOG_FIRST(8, "d3d: pushed primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
+    if (gpu::g_calls) gpu::g_calls.Add("pushed draw prim %u left out, %u bytes of vertices of %u", prim, bytes, stride);
 }
 
 // draws the open primitive: the slots it wrote are FLOAT4 inputs of the bound program, or of the fixed pipeline
@@ -1681,6 +1825,11 @@ void EndPrimitive() {
     uint32_t prim = g_im_prim, count = uint32_t(g_im_vertices.size() / 64), handle = g_state.vs_handle;
     g_im_prim = 0;
     if (!prim) return;
+    if (!g_im_array.empty()) {
+        DrawInline(prim, g_im_array);
+        g_im_array.clear();
+        return;
+    }
     if (!count) {
         if (gpu::g_calls) gpu::g_calls.Add("immediate draw prim %u left out, no vertices", prim);
         return;
@@ -1723,9 +1872,13 @@ bool ApplyImmediate(uint32_t m, uint32_t v) {
             g_im_prim = v;
             g_im_mask = 0;
             g_im_vertices.clear();
+            g_im_array.clear();
         } else {
             EndPrimitive();
         }
+        return true;
+    } else if (m == kInlineArray) {
+        if (g_im_prim) g_im_array.push_back(v);
         return true;
     } else if (m >= 0x1880 && m < 0x1900) {  // 2 floats, z = 0 and w = 1
         a += (m - 0x1880) / 8 * 4;
@@ -1799,7 +1952,7 @@ bool ApplyProgramStart(uint32_t m, uint32_t v) {
     return true;
 }
 
-// reads the commands pushed since the last call: vertex data between a begin and an end is drawn, visibility tests
+// reads the commands pushed since the last call: vertices between a begin and an end are drawn, visibility tests
 // are run, constants and program starts are stored, the rest is skipped
 void Walk(uint32_t end) {
     if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
@@ -1845,25 +1998,9 @@ HLE_STDCALL(D3DDevice_BeginPush, 1) {
     return g_push_begin;
 }
 
-// a primitive whose vertices came as an inline array, in the bound vertex format
-static void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
-    if (vertices.empty()) return;
-    uint32_t stride = VertexBytes();
-    uint32_t bytes = uint32_t(vertices.size()) * 4;
-    if (stride && bytes % stride == 0) {
-        DrawUp(prim, bytes / stride, vertices.data(), stride);
-        return;
-    }
-    LOG_FIRST(8, "d3d: EndPush primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
-    if (gpu::g_calls) gpu::g_calls.Add("pushed draw prim %u left out, %u bytes of vertices of %u", prim, bytes, stride);
-}
-
 static void RunCommands(uint32_t begin, uint32_t end) {
-    constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
     // vertex array offsets and formats, then index elements and draw arrays up to the inline array
     constexpr uint32_t kArrayOffsets = 0x1720, kArrayFormatsEnd = 0x17A0, kArrayDraws = 0x1800;
-    static std::vector<uint32_t> vertices;
-    uint32_t prim = 0;
     for (uint32_t p = begin; begin && p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
@@ -1876,14 +2013,7 @@ static void RunCommands(uint32_t begin, uint32_t end) {
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4, v = R32(p);
             ApplyVisibilityMethod(m, v);
-            if (m == kInlineArray) {
-                if (prim) vertices.push_back(v);
-            } else if (m == kBeginEnd) {
-                if (!v && prim) DrawInline(prim, vertices);
-                prim = v;
-                vertices.clear();
-                ApplyImmediate(m, v);
-            } else if ((m >= kArrayOffsets && m < kArrayFormatsEnd) || (m >= kArrayDraws && m < kInlineArray)) {
+            if ((m >= kArrayOffsets && m < kArrayFormatsEnd) || (m >= kArrayDraws && m < kInlineArray)) {
                 LOG_FIRST(16, "d3d: pushed commands draw from vertex arrays (method %04X), which is not run", m);
                 if (gpu::g_calls) gpu::g_calls.Add("pushed vertex array method %04X %08X left out", m, v);
             } else if (!ApplyConstant(m, v) && !ApplyImmediate(m, v) && m >> 2 < g_state.simple.size()) {
@@ -1955,6 +2085,7 @@ HLE_STDCALL(D3DDevice_Begin, 1) {
     g_im_prim = a[0];
     g_im_mask = 0;
     g_im_vertices.clear();
+    g_im_array.clear();
     SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) | 0x800);
     return 0;
 }

@@ -37,12 +37,20 @@ if(NOT XBE_DXC_DIR)
     set(XBE_DXC_DIR ${dxc_SOURCE_DIR}/bin/x64)
 endif()
 
+# code the game reached that xbe_recomp had missed, left beside the executable by the last run: config keeps it
+if(EXISTS ${CMAKE_BINARY_DIR}/missed.txt)
+    file(READ ${CMAKE_BINARY_DIR}/missed.txt missed)
+    file(APPEND ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt "${missed}")
+    file(REMOVE ${CMAKE_BINARY_DIR}/missed.txt)
+endif()
+
 # What the game needs to build its code on the player's PC (runtime/app/game_code.cpp), beside the executables: the
 # recompiler, clang and lld from the toolchain building this, the game's configs, the XDK layouts they include and the
 # headers the generated code includes
 set(XBE_COMPILER_DIR ${CMAKE_BINARY_DIR}/compiler)
 get_filename_component(XBE_LLVM_BIN ${CMAKE_CXX_COMPILER} DIRECTORY)
-file(GLOB XBE_GAME_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml)
+file(GLOB XBE_GAME_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml
+    ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt)
 set(XBE_COMPILER_HEADERS ${XBE_SDK_DIR}/runtime/cpu/x86_ops.h ${XBE_SDK_DIR}/runtime/cpu/x86_context.h)
 file(GLOB XBE_FREESTANDING_HEADERS CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/cpu/freestanding/*)
 file(GLOB XBE_LAYOUTS CONFIGURE_DEPENDS ${XBE_SDK_DIR}/xdk/*/layout.toml)
@@ -65,7 +73,7 @@ add_custom_target(compiler_files ALL
     VERBATIM)
 
 # x86 to C++ recompiler
-file(GLOB XBE_RECOMP_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/tools/recomp/*.cpp)
+file(GLOB XBE_RECOMP_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/tools/recomp/*.cpp ${XBE_SDK_DIR}/runtime/kernel/ordinals.cpp)
 add_executable(xbe_recomp ${XBE_RECOMP_SOURCES})
 set_target_properties(xbe_recomp PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${XBE_COMPILER_DIR})
 target_include_directories(xbe_recomp PRIVATE ${XBE_SDK_DIR}/runtime ${XBE_SDK_DIR}/tools/recomp)
@@ -77,6 +85,25 @@ add_executable(xbe_symbols ${XBE_SDK_DIR}/tools/symbols/main.cpp)
 target_include_directories(xbe_symbols PRIVATE ${XBE_SDK_DIR}/runtime)
 target_compile_definitions(xbe_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xbe_symbols PRIVATE Zydis tomlplusplus::tomlplusplus)
+
+# The target `symbols`: scans <xbe> in assets and writes the config, or adds what it lacks. Runs again when the scanner,
+# the SDK's xdk folders or the config change.
+function(add_xbe_scan xbe config)
+    set(path ${CMAKE_CURRENT_SOURCE_DIR}/config/${config})
+    set(stamp ${CMAKE_BINARY_DIR}/${config}.scanned)
+    file(GLOB sets CONFIGURE_DEPENDS ${XBE_SDK_DIR}/xdk/*/*.toml)
+    if(EXISTS ${path})
+        list(APPEND sets ${path})
+    endif()
+    add_custom_command(
+        OUTPUT ${stamp}
+        COMMAND xbe_symbols ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe} ${XBE_SDK_DIR}/xdk --out ${path}
+        COMMAND ${CMAKE_COMMAND} -E touch ${stamp}
+        DEPENDS xbe_symbols ${sets}
+        COMMENT "Scanning ${xbe}"
+        VERBATIM)
+    add_custom_target(symbols DEPENDS ${stamp})
+endfunction()
 
 set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -98,6 +125,21 @@ target_include_directories(xbe_optional PRIVATE ${XBE_SDK_DIR}/runtime)
 target_include_directories(xbe_optional SYSTEM PRIVATE ${imgui_SOURCE_DIR})
 target_compile_options(xbe_optional PRIVATE -fno-strict-aliasing)
 target_compile_definitions(xbe_optional PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+
+# A quoted or whole number value of a config's [xbe] table, empty when it has none.
+function(xbe_config_value out config key)
+    set(value)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config})
+        file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} line REGEX "^${key} *=" LIMIT_COUNT 1 ENCODING UTF-8)
+        string(REPLACE "\\;" ";" line "${line}")  # file(STRINGS) escapes semicolons
+        if(line MATCHES "= *\"([^\"]*)\"")
+            set(value "${CMAKE_MATCH_1}")
+        elseif(line MATCHES "= *([0-9]+)")
+            set(value "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    set(${out} "${value}" PARENT_SCOPE)
+endfunction()
 
 # The folder a config's [xbe] path keeps the game in: assets, or another when one repository holds two games.
 function(xbe_assets_dir out config)
@@ -125,7 +167,8 @@ function(add_xbe_image target xbe config partitions game_dir)
     foreach(i RANGE ${last})
         list(APPEND GEN_SOURCES ${GEN}/x86_recomp.${i}.cpp)
     endforeach()
-    file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XBE_SDK_DIR}/xdk/*/*.toml)
+    file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml
+         ${CMAKE_CURRENT_SOURCE_DIR}/config/missed.txt ${XBE_SDK_DIR}/xdk/*/*.toml)
     add_custom_command(
         OUTPUT ${GEN}/codegen.stamp
         BYPRODUCTS ${GEN_SOURCES} ${GEN}/x86_recomp_shared.h ${GEN}/image_symbols.h ${GEN}/hook_exports.h
@@ -171,6 +214,8 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_compile_options(${target}_code PRIVATE -fms-compatibility-version=19.40 -O2 -fno-strict-aliasing -nostdinc
         -nostdinc++ -w)
     target_link_libraries(${target}_code PRIVATE ${target})
+    # linked again after the executable: an older DLL is built anew on the next start
+    set_target_properties(${target}_code PROPERTIES LINK_DEPENDS $<TARGET_FILE:${target}>)
     target_link_options(${target}_code PRIVATE -fuse-ld=lld -Wl,/noentry,/nodefaultlib,/opt:noicf
         -Wl,/def:${GEN}/exports.def)
     # a stamp from an earlier build on the executable's first start would outrank this DLL

@@ -20,9 +20,11 @@ This tool is for making your own port. If you just want to play one, use the lin
 
 ## Game Setup
 ### 1. Name Your Port
-- Set `GAME_TITLE`, `GAME_XBE` and `GAME_EXE` at the top of `build.bat`, and `GAME_EXE` in `release.bat`.
-- Use the same exe and xbe names in the `add_xbe_image` line of `CMakeLists.txt`.
-- Fill in `src/common/game_info.cpp`, which holds the window title, file names and the game's own settings.
+The first build reads the game's name from its `.xbe` and uses it for the exe, the window title and the release zip.
+
+- If the game's main `.xbe` isn't `default.xbe`, set `GAME_XBE` at the top of `build.bat`.
+- To change the names after the first build, edit `title_name` (window title) and `library` (exe name, written as `<exe>.dll`) in `config\game.toml` and build again.
+- Fill in `src/common/game_info.cpp`, which holds the game's own settings.
 
 ### 2. Add the Required Game Files
 Place your extracted game data files in the `assets` folder, with the game's `.xbe` and its folders beside it. Never upload game files, keys or generated code to your repository.
@@ -42,7 +44,9 @@ Install [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) and 
 ### 4. Build the Project
 - Run `build.bat`. The first build recompiles the entire game and can take 30 to 90 minutes on weaker systems.
 - The first build also runs `xbe_symbols`, which finds the Xbox library functions in your game and writes them to `config\game.toml`. Any it couldn't find are listed and set to 0, and the game stops with an error if it calls one. You can fill these in by hand.
+- After an SDK update, `build.bat` scans the game again and adds any names it can find now. Your own changes are kept, and only a `0` marked `# not found` is filled in, so remove that comment if a name should stay at 0.
 - When it finishes, run the exe in `out\build\release`.
+- If the game reaches code the recompiler missed, it closes and leaves the address in `missed.txt` beside the exe. Run `build.bat` again to add it, which happens by itself if you started the game from there. The addresses are kept in `config\missed.txt`, so include it in your repository.
 
 ### 5. Change the Game's Code
 Changes to the game go in `src/game`.
@@ -52,12 +56,12 @@ Changes to the game go in `src/game`.
 - To look through the game in Ghidra, run `python sdk/tools/symbols/xbe2pe.py config/game.toml game.exe` after a build. This makes an exe Ghidra can open, with the recompiled functions already marked.
 
 ### Games With More Than One XBE
-Give each `.xbe` its own config and `add_xbe_image` line. Run `xbe_symbols` with `--name` to set the folder its generated code goes in, which is also the last value in `add_xbe_image`.
+Give each `.xbe` its own config and `add_xbe_image` line. Run `xbe_symbols` with `--name` to set the folder its generated code goes in, which is also the last value in `add_xbe_image`, and with `--library` to give its exe a name of its own.
 
 ### Supported XDK Versions
 Games built with the following XDK versions are supported: 3911, 4039, 4134, 4361, 4432, 4531, 4627, 4721, 4831, 4928, 5028, 5120, 5233, 5344, 5455, 5558, 5659, 5788 and 5849.
 
-Any other version needs its own folder in `xdk`, with a `layout.toml` and a `signatures.toml`. The signatures are made from a game with a finished config:
+Any other version needs its own folder in `xdk`, with a `layout.toml` and a `signatures.toml`. `xbe_symbols` still fills in most of the config, using the signatures of the other versions. The new signatures are then made from the finished config:
 ```
 xbe_symbols --sign config/game.toml --out sdk/xdk/<version>/signatures.toml
 ```
@@ -72,6 +76,7 @@ Signatures only store the length and hash of each function, never any library co
 - **V-Sync** - Reduces screen tearing.
 - **HDR Output** - Enables HDR10 output on displays with Windows HDR turned on, detected automatically. Highlights extend up to the display's peak brightness.
 - **Max Frame Rate** - Caps the frame rate to your monitor's refresh rate or a custom value, or removes the cap entirely.
+- **FPS Counter** - Displays the frame rate on screen.
 - **Colour Blind Mode** - Adjusts the colours for Protanopia, Deuteranopia or Tritanopia.
 
 ### Graphics
@@ -86,9 +91,10 @@ Signatures only store the length and hash of each function, never any library co
 
 ### Input
 - **Controller** - Supports Xbox, PlayStation and Switch controllers through SDL3, with hot plugging and rumble.
+- **Input Devices** - Picks which controller each player uses, or keyboard and mouse when your port supports them.
 
 ### General
-- **Settings Overlay** - Opened with F10, and lets you change these settings while the game is running. Your port can give it the game's own colours and add its own pages.
+- **Settings Overlay** - Opened with F10, or Back and Start together on a controller, and lets you change these settings while the game is running. Your port can give it the game's own colours and add its own pages.
 - **Pause On Focus Loss** - Pauses the game and its sound while the window is in the background or minimized.
 - **Audio Mode** - Choose between Automatic, which follows your speakers, Mono, Stereo and 5.1 Surround.
 - **ISO Support** - Plays from an ISO in the `assets` folder, or from the extracted data files.
@@ -98,11 +104,11 @@ Signatures only store the length and hash of each function, never any library co
 - **Boot Splash** - Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.
 - **Crash Dumps** - Writes crash dumps to a `CrashDumps` folder beside the exe.
 - **Frame Capture** - Press F3 to save everything the game drew in a frame, along with its textures, Direct3D calls, threads and memory. Files go in the `captures` folder, or wherever `XBE_CAPTURE_DIR` points.
-- **Sound Capture** - Press F4 to start saving every DirectSound call and the mix as a `.wav`, and again to stop. Files go in the same folder. Drop the `sound.capture` it makes onto the game's exe to mix the same sound again with a newer build.
+- **Sound Capture** - Press F4 to start saving every DirectSound call, how each sound was played, its samples, each mix bin and the mix as `.wav` files, along with levels, threads and memory, and again to stop. Files go in the same folder. Drop the `sound.capture` it makes onto the game's exe to mix the same sound again with a newer build.
 - **Debug Options** - Set `XBE_PERF` to log frame timing, or `XBE_D3D12_DEBUG` to turn on the Direct3D 12 debug layer.
 
 ### Recompiler
-- **Automatic Function Search** - Finds the game's functions and switch tables for you. Anything it gets wrong can be corrected in the config with `[[function]]`, `[[switch]]` and `data_ranges`.
+- **Automatic Function Search** - Finds the game's functions and switch tables for you, and adds any it missed once the game reaches them. Anything else it gets wrong can be corrected in the config with `[[function]]`, `[[switch]]` and `data_ranges`.
 - **Automatic XDK Setup** - Finds the Xbox library functions in a new game and writes its config, including games built with link time code generation.
 - **Full CPU Support** - Translates x87, MMX and SSE code, and C++ exceptions work as they do on the Xbox. x87 precision follows the game's own setting.
 - **Replaceable Functions** - Any function in the game can be replaced or hooked without editing the generated code.
