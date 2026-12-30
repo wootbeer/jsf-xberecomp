@@ -96,34 +96,71 @@ X86_FUNC(sub_0002EB47) {
     __imp__sub_0002EB47(ctx, base);
 }
 
-// A target's marker (0x0012204E; the camera in edi) draws its bracket at the target's place on the screen, then calls
-// this with 0 (with 1 for a target behind the camera) and tests that place, plus and minus the bracket's radius,
-// against the screen; outside, or behind, the marker's arrow is put on the 4:3 screen's border, on the way from the
-// middle to the target. In the wide picture a target past the 4:3 screen's side is still in view, so its x
-// (the caller's [ebp+0x38], ebp being esp + 0x84 at both calls) is squeezed toward the middle first, as the HUD is.
-// Nothing after the tests reads it.
-X86_EXTERN_FUNC(__imp__sub_00121A12);
-X86_FUNC(sub_00121A12) {
-    uint32_t ret = R32(ctx.esp), arg = R32(ctx.esp + 4), marker = ctx.ecx;
-    bool behind = ret == 0x00122227u && arg == 1;
-    float k = widescreen::Squeeze();
-    if (marker && (behind || (ret == 0x00122395u && arg == 0))) {
-        widescreen::MarkerSeen(marker);
-        uint32_t frame = ctx.esp + 0x84, cam = ctx.edi;
-        int32_t w = int32_t(R32(cam + 8)), h = int32_t(R32(cam + 12));
-        float x = ReadFloat(frame + 0x38), y = ReadFloat(frame + 0x3C);
-        if (w >= 320 && w <= 4096 && h >= 240 && h <= 4096 && std::abs(x) < 1e6f && std::abs(y) < 1e6f) {
-            float middle = float(w) / 2;
-            x = middle + (x - middle) * k;
-            WriteFloat(frame + 0x38, x);
-            // the radius as the test takes it, at 0x0012239B
-            uint32_t bracket = R32(marker + 0x84);
-            float r = Pointer(bracket) ? ReadFloat(bracket + 0x28) * ReadFloat(0x0028CBD8) : 0;
-            if (!std::isfinite(r)) r = 0;
-            uint32_t arrow = R32(marker + 0x80);
-            bool outside = behind || x - r < 0 || x + r > float(w) || y - r < 0 || y + r > float(h);
-            if (k < 1 && outside && Pointer(arrow)) widescreen::ArrowSeen(arrow);
+// A sphere against a camera's view (thiscall, the frustum in ecx, at +0x10 in the camera; the sphere on the stack: x, y,
+// z, -, radius), as called for a scene node about to be drawn. The HUD's camera is orthographic (+0x98) and looks at the
+// 4:3 screen's pixels, so the bracket of a target past its sides, still in the wide picture, was left out: such a node
+// is tested where the wide picture has it. Other pieces keep the game's test: past the side is where it hides them.
+X86_EXTERN_FUNC(__imp__sub_00016B3F);
+X86_FUNC(sub_00016B3F) {
+    uint32_t cam = ctx.ecx - 0x10, sphere = R32(ctx.esp + 4);
+    float k = 1;
+    if (R32(ctx.esp) == 0x0002F623u && R32(cam + 0x98)) k = widescreen::Squeeze();
+    if (k < 1) {
+        float x = ReadFloat(sphere), y = ReadFloat(sphere + 4), r = ReadFloat(sphere + 0x10), w = float(int32_t(R32(cam + 8)));
+        if ((x + r <= 0 || x - r >= w) && widescreen::NearBracket(x, y, r)) {
+            WriteFloat(sphere, w / 2 + (x - w / 2) * k);
+            __imp__sub_00016B3F(ctx, base);
+            WriteFloat(sphere, x);
+            return;
         }
     }
+    __imp__sub_00016B3F(ctx, base);
+}
+
+// A target's marker (0x0012204E; the marker in esi, the camera in edi) puts its bracket at the target's place on the
+// screen and tests that place, plus and minus the bracket's radius, against the screen; outside, or for a target behind
+// the camera, the marker's arrow is put on the 4:3 screen's border, on the way from the middle to the target. In the
+// wide picture a target past the 4:3 screen's side is still in view, so its x (the marker function's [ebp+0x38], ebp
+// being esp + 0x84 at the calls below) is squeezed toward the middle before the tests, as the HUD is. Nothing after
+// them reads it.
+static void SqueezeTarget(X86Context& ctx) {
+    float k = widescreen::Squeeze();
+    uint32_t at = ctx.esp + 0x84 + 0x38;
+    int32_t w = int32_t(R32(ctx.edi + 8));
+    float x = ReadFloat(at);
+    if (k < 1 && w >= 320 && w <= 4096 && std::abs(x) < 1e6f) WriteFloat(at, float(w) / 2 + (x - float(w) / 2) * k);
+}
+
+// shows or hides a marker's bracket (thiscall, 1 to hide): called before the tests when it has one
+X86_EXTERN_FUNC(__imp__sub_00121A12);
+X86_FUNC(sub_00121A12) {
+    uint32_t ret = R32(ctx.esp);
+    if (ret == 0x00122227u || ret == 0x00122395u) {
+        widescreen::MarkerSeen(ctx.ecx);
+        SqueezeTarget(ctx);
+    }
     __imp__sub_00121A12(ctx, base);
+}
+
+// whether a point is on the screen (thiscall on the camera): for a marker with no bracket the only test
+X86_EXTERN_FUNC(__imp__sub_0002726F);
+X86_FUNC(sub_0002726F) {
+    if (R32(ctx.esp) == 0x00122412u && !R32(ctx.esi + 0x84)) SqueezeTarget(ctx);
+    __imp__sub_0002726F(ctx, base);
+}
+
+// shows or hides a marker's arrow (thiscall, 1 to hide): called from 0x00122432 when the arrow is shown and placed
+X86_EXTERN_FUNC(__imp__sub_001219BD);
+X86_FUNC(sub_001219BD) {
+    uint32_t ret = R32(ctx.esp), marker = ctx.ecx;
+    if (ret == 0x00122437u) {
+        if (!R32(marker + 0x84)) {
+            widescreen::MarkerSeen(marker);
+            bool behind = R32(ctx.esp + 0x84 + 0x64) >> 16 & 0xFF;  // [ebp+0x66]: neither call above was made
+            if (behind) SqueezeTarget(ctx);
+        }
+        uint32_t arrow = R32(marker + 0x80);
+        if (widescreen::Squeeze() < 1 && Pointer(arrow)) widescreen::ArrowSeen(arrow);
+    }
+    __imp__sub_001219BD(ctx, base);
 }

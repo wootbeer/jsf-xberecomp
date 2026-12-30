@@ -70,6 +70,10 @@
 - What a frame is (play, a screen over play, a menu) is known from the one
   before. A screen that opens over play is also known within its first frame,
   once its panel is drawn (the pause buttons jumped to the sides for a frame).
+- Target markers past the 4:3 sides (not yet run on Windows): the HUD camera's
+  culling (0x16B3F from 0x2F61E) keeps a bracket still in the wide picture; an
+  arrow is known where the game shows it (0x1219BD from 0x122432), bracket or
+  not, and the parts of its model with it (children +0x14, world place +0x38).
 - Known, as in jsfrecomp: the sun's glow goes out near the wide screen's
   sides, as the game takes it for off its 4:3 screen.
 

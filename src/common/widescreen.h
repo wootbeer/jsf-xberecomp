@@ -20,9 +20,11 @@ void EndScene();  // before a Swap: nothing more is drawn
 void EndFrame();  // after a Swap
 // a scene node was given a place
 void NodePlaced(uint32_t node, float x, float y, float z);
-// a target's marker is about to be tested against the screen's edges
+// a target's marker was placed
 void MarkerSeen(uint32_t marker);
 // that marker gets its arrow to a target off the screen
 void ArrowSeen(uint32_t node);
+// a HUD piece there is of a target's bracket, or by one
+bool NearBracket(float x, float y, float r);
 
 }  // namespace widescreen

@@ -131,19 +131,32 @@ public:
         }
     }
 
-    // the marker and its widgets (+0x78 to +0x98: the bracket +0x84, the arrow +0x80, the arcs, the lead triangle)
+    // the marker's nodes: the arrow +0x80 and the bracket +0x84 with all their models' parts, and the others from +0x78
+    // to +0x98. The arcs +0x88 to +0x94 are widgets, with their node at +0x64
     void MarkerSeen(uint32_t marker) {
         std::lock_guard lock(m_);
-        Seen(widgets_, marker);
         for (uint32_t o = 0x78; o <= 0x98; o += 4) {
             uint32_t w = kernel::R32(marker + o);
-            if (w >= 0x00010000u && w < 0x08000000u && !(w & 3)) Seen(widgets_, w);
+            if (!Pointer(w)) continue;
+            Seen(widgets_, w);
+            if (o >= 0x88 && o <= 0x94 && mem::IsCommitted(w + 0x67)) w = kernel::R32(w + 0x64);
+            if (o >= 0x80 && o <= 0x94) SeeParts(w, w, 0);
         }
+        uint32_t bracket = kernel::R32(marker + 0x84);
+        if (Pointer(bracket)) Seen(brackets_, bracket);
     }
 
     void ArrowSeen(uint32_t node) {
         std::lock_guard lock(m_);
         Seen(arrows_, node);
+    }
+
+    bool NearBracket(float x, float y, float r) {
+        std::lock_guard lock(m_);
+        return std::any_of(brackets_.begin(), brackets_.end(), [&](const Widget& w) {
+            return Readable(w.node) &&
+                   std::hypot(ReadFloat(w.node + kPlace) - x, ReadFloat(w.node + kPlace + 4) - y) <= r + 64;
+        });
     }
 
     void EndFrame() {
@@ -153,6 +166,8 @@ public:
         std::erase_if(moves_, old);
         std::erase_if(widgets_, old);
         std::erase_if(arrows_, old);
+        std::erase_if(brackets_, old);
+        std::erase_if(parts_, old);
     }
 
     // a HUD piece's world translation is its place: x and z are the screen's x and y, y its layer. An arrow's x comes
@@ -160,7 +175,19 @@ public:
     bool IsMarker(float x, float layer, float y, std::optional<float>& arrow) {
         std::lock_guard lock(m_);
         auto same = [&](float nx, float ny) { return std::abs(nx - x) < 0.01f && std::abs(ny - y) < 0.01f; };
-        bool marker = std::any_of(moves_.begin(), moves_.end(), [&](const Move& m) { return same(m.x, m.y); }) ||
+        // a model's part is beside its node's place, at its own in the world
+        bool part = false;
+        for (const Part& p : parts_) {
+            if (!Readable(p.node) || !same(ReadFloat(p.node + kWorldPlace), ReadFloat(p.node + kWorldPlace + 4)) ||
+                std::abs(ReadFloat(p.node + kWorldPlace + 8) - layer) > 0.5f)
+                continue;
+            part = true;
+            bool shown = std::any_of(arrows_.begin(), arrows_.end(), [&](const Widget& w) { return w.node == p.of; });
+            if (!shown || !Readable(p.of)) continue;
+            arrow = ReadFloat(p.of + kPlace);
+            return true;
+        }
+        bool marker = part || std::any_of(moves_.begin(), moves_.end(), [&](const Move& m) { return same(m.x, m.y); }) ||
                       std::any_of(widgets_.begin(), widgets_.end(), [&](const Widget& w) {
                           return Readable(w.node) && same(ReadFloat(w.node + kPlace), ReadFloat(w.node + kPlace + 4));
                       });
@@ -180,7 +207,9 @@ public:
 
 private:
     static constexpr uint32_t kNodes = 8192;
-    static constexpr uint32_t kPlace = 0x78;  // a node's x, y, z
+    static constexpr uint32_t kPlace = 0x78;       // a node's x, y, z, within its parent
+    static constexpr uint32_t kWorldPlace = 0x38;  // the same in the world: the HUD's camera is not turned
+    static constexpr uint32_t kChildren = 0x14;    // a vector's address, its first two words the begin and the end
     static constexpr uint64_t kKeep = 3;      // frames
 
     struct Node {
@@ -198,9 +227,29 @@ private:
         uint64_t frame;
     };
 
+    struct Part {
+        uint32_t node, of;  // of: the marker's node it is part of
+        uint64_t frame;
+    };
+
+    static bool Pointer(uint32_t p) { return p >= 0x00010000u && p < 0x08000000u && !(p & 3); }
+
+    // a node and those below it
+    void SeeParts(uint32_t node, uint32_t of, int depth) {
+        if (!Pointer(node) || !Readable(node) || depth > 4 || parts_.size() >= 4096) return;
+        auto p = std::find_if(parts_.begin(), parts_.end(), [&](const Part& e) { return e.node == node; });
+        if (p != parts_.end()) *p = {node, of, frame_};
+        else parts_.push_back({node, of, frame_});
+        uint32_t list = kernel::R32(node + kChildren);
+        if (!Pointer(list) || !mem::IsCommitted(list) || !mem::IsCommitted(list + 7)) return;
+        uint32_t at = kernel::R32(list), end = kernel::R32(list + 4);
+        if (!Pointer(at) || end < at || end - at > 64 * 4) return;
+        for (; at < end && mem::IsCommitted(at); at += 4) SeeParts(kernel::R32(at), of, depth + 1);
+    }
+
     // freed since it was seen, its memory may be gone
     static bool Readable(uint32_t node) {
-        return mem::IsCommitted(node + kPlace) && mem::IsCommitted(node + kPlace + 11);
+        return mem::IsCommitted(node) && mem::IsCommitted(node + kPlace + 11);
     }
 
     void Seen(std::vector<Widget>& in, uint32_t node) {
@@ -216,7 +265,8 @@ private:
     uint64_t frame_ = 1;
     std::vector<Node> nodes_ = std::vector<Node>(kNodes);
     std::vector<Move> moves_;
-    std::vector<Widget> widgets_, arrows_;
+    std::vector<Widget> widgets_, arrows_, brackets_;
+    std::vector<Part> parts_;
 };
 Markers g_markers;
 
@@ -871,5 +921,6 @@ void NodePlaced(uint32_t node, float x, float y, float z) {
 }
 void MarkerSeen(uint32_t marker) { g_markers.MarkerSeen(marker); }
 void ArrowSeen(uint32_t node) { g_markers.ArrowSeen(node); }
+bool NearBracket(float x, float y, float r) { return g_markers.NearBracket(x, y, r); }
 
 }  // namespace widescreen
