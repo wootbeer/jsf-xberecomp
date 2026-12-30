@@ -2,7 +2,7 @@
 
 ## Base
 
-- `sdk/`: Xbox XBE Recomp at upstream commit 5698638 (SDK_VERSION 0.1.0),
+- `sdk/`: Xbox XBE Recomp at upstream commit 204eb0e (SDK_VERSION 0.1.0),
   its `templates/` left out. To update: merge upstream onto a commit of the
   old base with our `sdk/` laid over it, then re-run `xbe_symbols` and
   compare with `config/game.toml`.
@@ -10,7 +10,7 @@
   agrees with every value we had proven here, and its 10 further ones were
   checked in this game too; its signatures contradict no address in our
   config. Its render-state numbering replaced ours.
-- 5698638 carries flags across call and ret (the CRT's 0x207971, run 13); our
+- Since 5698638 upstream carries flags across call and ret (the CRT's 0x207971, run 13); our
   host math symbols stay. Its scanner contradicts nothing in our config, but
   still offers the false XInputGetCapabilities: `build.bat` here does not
   rescan. Code the game reaches unrecompiled goes to `config/missed.txt`
