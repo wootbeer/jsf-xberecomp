@@ -5,6 +5,7 @@
 //   programs multiplies the position by. Light, fog and textures are the newer frame's.
 // - An object is paired with the one that drew the same things in the frame before, the nearest first in the world.
 // - One with no clear partner, or that jumped, is drawn where it is now from where the camera was.
+// - One that the camera's own move throws across the screen, as a change of view does the ship, is not blended.
 // - After a cut nothing is blended.
 #include "common/interpolation.h"
 
@@ -109,6 +110,16 @@ bool Reshaped(const Matrix& a, const Matrix& b) {
         if (dot < 0.5 * la * lb) return true;
     }
     return false;
+}
+
+// from one to the other no frame's steady move goes: from behind the eye, over a quarter of the screen, or to over
+// twice as near or far
+template <typename T>
+bool Thrown(const T& from, const T& to) {
+    double x, y, px, py;
+    if (!Origin(to, x, y) || std::abs(x) > 1.5 || std::abs(y) > 1.5) return false;
+    if (!Origin(from, px, py) || std::hypot(x - px, y - py) > 0.5) return true;
+    return from[15] > 2 * to[15] || to[15] > 2 * from[15];
 }
 
 }  // namespace
@@ -563,6 +574,7 @@ bool Interpolator::Pair(Frame& now, const Frame& last) {
         } else {
             alone++;
         }
+        if (c.perspective && Thrown(o.before, o.rows)) o.before = o.rows;
         o.moved = o.before != o.rows;
         moved += o.moved;
     }

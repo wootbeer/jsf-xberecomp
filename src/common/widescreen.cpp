@@ -140,7 +140,8 @@ public:
             if (!Pointer(w)) continue;
             Seen(widgets_, w);
             if (o >= 0x88 && o <= 0x94 && mem::IsCommitted(w + 0x67)) w = kernel::R32(w + 0x64);
-            if (o >= 0x80 && o <= 0x94) SeeParts(w, w, 0);
+            // the arcs +0x90 and +0x94 are around the arrow, +0x88 and +0x8C around the bracket
+            if (o >= 0x80 && o <= 0x94) SeeParts(w, o >= 0x90 ? kernel::R32(marker + 0x80) : w, 0);
         }
         uint32_t bracket = kernel::R32(marker + 0x84);
         if (Pointer(bracket)) Seen(brackets_, bracket);
@@ -192,6 +193,14 @@ public:
                           return Readable(w.node) && same(ReadFloat(w.node + kPlace), ReadFloat(w.node + kPlace + 4));
                       });
         if (!marker) return false;
+        // what is around a bracket has its very place, as what is around an arrow has the arrow's: a target half off the
+        // screen has both, side by side
+        auto at = [&](const std::vector<Widget>& in) {
+            return std::any_of(in.begin(), in.end(), [&](const Widget& w) {
+                return Readable(w.node) && same(ReadFloat(w.node + kPlace), ReadFloat(w.node + kPlace + 4));
+            });
+        };
+        if (at(brackets_) && !at(arrows_)) return true;
         // the arcs and the triangle drawn with an arrow are around it on its layer; the bracket's is far above
         for (const Widget& w : arrows_) {
             if (!Readable(w.node)) continue;

@@ -33,7 +33,8 @@ constexpr const char* kEdges[] = {"THE MIDDLE", "THE SCREEN'S EDGES"};
 constexpr const char* kStereo[] = {"OFF", "SIDE BY SIDE", "VR", "RED/CYAN"};
 constexpr const char* kStereoDepth[] = {"LOWEST", "LOW", "MEDIUM", "HIGH", "HIGHEST"};
 constexpr const char* kStereoPop[] = {"LOW", "MEDIUM", "HIGH"};
-constexpr const char* kMeter[] = {"OFF", "NUMBERS", "NUMBERS AND GRAPH"};
+constexpr const char* kMeter[] = {"OFF", "ON", "WITH DETAILS", "WITH A GRAPH"};
+constexpr uint32_t kMeterValues[] = {0, 3, 1, 2};
 constexpr const char* kDistances[] = {"ORIGINAL", "X2", "X4", "X8"};
 
 void Toggle(const char* label, bool& flag) {
@@ -156,7 +157,7 @@ void DrawDisplay() {
     Percent("HUD SIZE", g_options.hud_size, 50, 150, 10);
     Either("HUD PANELS AT", kEdges, g_options.hud_edges);
     Toggle("FRAME INTERPOLATION", g_options.interpolation);
-    Choice("FRAME RATE SHOWN", kMeter, g_options.frame_meter);
+    Listed("FPS COUNTER", kMeter, kMeterValues, g_options.frame_meter);
     Choice("3D", kStereo, g_options.stereo);
     Choice("3D DEPTH", kStereoDepth, g_options.stereo_depth);
     Choice("3D POP-OUT", kStereoPop, g_options.stereo_pop);
@@ -216,6 +217,8 @@ void RestorePicture() {
     g_options.saturation = d.saturation;
 }
 
+void DrawSound() { panel::Section("SOUND"); }
+
 void DrawVolumes() {
     Percent("MASTER VOLUME", g_options.master_volume, 0, 100, 5);
     Percent("MUSIC VOLUME", g_options.music_volume, 0, 100, 5);
@@ -245,6 +248,7 @@ void options::AddToPanel() {
     panel::AddRows({"COLOUR BLIND MODE", DrawPicture, RestorePicture});
     panel::AddRows({"MSAA", DrawEdges, RestoreEdges});
     panel::AddRows({"ANISOTROPIC FILTERING", DrawDistances, RestoreDistances});
+    panel::AddRows({"PAUSE ON FOCUS LOSS", DrawSound, nullptr});  // over the panel's own AUDIO MODE
     panel::AddRows({"AUDIO MODE", DrawVolumes, RestoreVolumes});
 }
 

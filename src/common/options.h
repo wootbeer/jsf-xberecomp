@@ -10,7 +10,7 @@ struct Options {
     bool hide_hud = false;         // in play
     uint32_t hud_size = 100;       // percent, about the side each piece keeps to
     bool interpolation = false;    // pictures between the game's frames
-    uint32_t frame_meter = 0;      // 0 off, 1 numbers, 2 a graph too
+    uint32_t frame_meter = 0;      // 0 off, 1 with details, 2 a graph too, 3 the pictures a second alone
     uint32_t stereo = 0;           // 3D: 0 off, 1 side by side, 2 the same for VR viewers, 3 red and cyan glasses
     uint32_t stereo_depth = 2;     // 0 the least to 4
     uint32_t stereo_pop = 1;       // 0 to 2: how much comes out of the screen

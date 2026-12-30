@@ -93,10 +93,11 @@ void meter::Draw() {
     if (!g_options.frame_meter) return;
     Count();
     char text[80];
-    std::snprintf(text, sizeof(text), "%.0f FPS   GAME %.0f   SLOWEST %.1f MS", g_numbers.pictures, g_numbers.steps,
-                  g_numbers.longest);
+    if (g_options.frame_meter == 3) std::snprintf(text, sizeof(text), "%.0f FPS", g_numbers.pictures);
+    else std::snprintf(text, sizeof(text), "%.0f FPS   GAME %.0f   SLOWEST %.1f MS", g_numbers.pictures, g_numbers.steps,
+                       g_numbers.longest);
     const app::panel::Colors& colors = app::panel::GetColors();
-    float em = ImGui::GetFontSize(), pad = em * 0.4f, graph = g_options.frame_meter > 1 ? em * 3 : 0;
+    float em = ImGui::GetFontSize(), pad = em * 0.4f, graph = g_options.frame_meter == 2 ? em * 3 : 0;
     ImVec2 size = ImGui::CalcTextSize(text);
     float w = std::max(size.x, graph ? em * 16 : 0.0f) + pad * 2, h = size.y + pad * 2 + graph;
     ImVec2 at(0, 0);

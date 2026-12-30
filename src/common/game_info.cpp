@@ -87,6 +87,6 @@ const app::GameInfo app::kGame = {
     .rumble = options::Rumble,            // changes a rumble before it is set
     .frame_aspect = widescreen::FrameAspect,  // the shape the frame is shown at
     .title_frame_rate = true,             // locked to the game's own 60: its speed is not proven above it
-    .own_counter = true,                  // FRAME RATE SHOWN, which knows of interpolation
+    .own_counter = true,                  // ours, which knows of interpolation
     .own_players = true,                  // CONTROLS
 };

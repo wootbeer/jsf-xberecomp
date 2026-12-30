@@ -74,6 +74,9 @@
   culling (0x16B3F from 0x2F61E) keeps a bracket still in the wide picture; an
   arrow is known where the game shows it (0x1219BD from 0x122432), bracket or
   not, and the parts of its model with it (children +0x14, world place +0x38).
+  The arcs +0x88/+0x8C go with the bracket, +0x90/+0x94 with the arrow.
+- Menu text (`src/game/text.cpp`): the XDK font class's draw, 0x1D1800, loses
+  the outer half texel of each letter (lines under the text at high resolution).
 - Known, as in jsfrecomp: the sun's glow goes out near the wide screen's
   sides, as the game takes it for off its 4:3 screen.
 
@@ -85,7 +88,8 @@
   before's by `src/common/interpolation.cpp`. Up to a frame later on screen.
 - Blended per matrix (object), not per draw: fixed function's, or c150-c153,
   the position rows of all 12 vertex programs. An object with no clear
-  partner, or that jumped, follows the camera only. Not blended: the shadow
+  partner, or that jumped, follows the camera only. One thrown across the
+  screen by a change of view is not blended. Not blended: the shadow
   map, pretransformed 2D, vertices the game moves itself (particles).
 - Checked on Linux with simulated scenes and a dummy renderer: placing,
   pacing at 120 to 240, and that the game keeps 60 when replays are too slow
