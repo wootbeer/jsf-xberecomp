@@ -693,9 +693,11 @@ private:
     // where a piece goes: play's rules, or over play the middle, but for the pieces play had against a side
     float PieceAnchor(const Box& b, bool record) {
         if (kind_ == Kind::Over) {
+            // play may go on below what is over it, the controller's picture for one: a marker has moved since
+            if (marker_) return Anchor(b);
             for (const auto& p : play_.Last())
                 if (p.box.Near(b, 2)) return p.anchor;
-            return 0;
+            return LabelOver(b);
         }
         float a = Anchor(b);
         if (record && a != 0) play_.Add(b, a);
@@ -726,7 +728,23 @@ private:
             panels_.Add(b, side);
             return side;
         }
-        return InPanel(b, side) ? side : 0;
+        auto label = [&](const Pieces::Piece& p) { return p.anchor == side && Labels(b, p.box); };
+        return InPanel(b, side) || panels_.Find(label) ? side : 0;
+    }
+
+    // a line of text right above a panel, as the target's name is above its display. It may start well beside it
+    static bool Labels(const Box& b, const Box& panel) {
+        return b.H() < 40 && b.Cy() < panel.y0 && b.y1 > panel.y0 - 36 && b.x0 <= panel.Cx() && b.x1 >= panel.Cx();
+    }
+
+    // with something over play: the side of a label whose words changed since, where play had one
+    float LabelOver(const Box& b) const {
+        for (const auto& p : play_.Last()) {
+            if (p.box.W() < 90 || p.box.H() < 90 || !Labels(b, p.box)) continue;
+            for (const auto& l : play_.Last())
+                if (l.anchor == p.anchor && Labels(l.box, p.box) && std::abs(l.box.y1 - b.y1) <= 6) return p.anchor;
+        }
+        return 0;
     }
 
     bool InPanel(const Box& b, float side) const {
@@ -741,9 +759,10 @@ private:
         return InPanel(b, -1) ? -1.0f : InPanel(b, 1) ? 1.0f : other;
     }
 
-    // A HUD piece that 3D may be drawn in, as the target display's ring has its ship
+    // A HUD piece that 3D may be drawn in, as the target display's ring has its ship. Not a target's marker: one that
+    // passes over the ring's place in the 4:3 picture took the ship with it
     void NoteFrame() {
-        if (!box_ || frames_.size() >= 64 || FullWidth() || box_->W() < 16 || box_->H() < 16) return;
+        if (marker_ || !box_ || frames_.size() >= 64 || FullWidth() || box_->W() < 16 || box_->H() < 16) return;
         frames_.push_back({*box_, Placed(*box_, PanelOr(*box_, PieceAnchor(*box_, false)))});
     }
 

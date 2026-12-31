@@ -20,6 +20,8 @@ float ReadFloat(uint32_t va) {
 
 void WriteFloat(uint32_t va, float f) { std::memcpy(kernel::HostPtr(va), &f, 4); }
 
+bool g_large = false;  // the view under way is a Large one
+
 // of a view (0x00033621, in ebx) this is the whole screen or half of it, not a picture inside the HUD
 bool Large(uint32_t view) { return int32_t(R32(view + 0x1C)) >= 288 && int32_t(R32(view + 0x20)) >= 216; }
 
@@ -31,12 +33,11 @@ bool Large(uint32_t view) { return int32_t(R32(view + 0x1C)) >= 288 && int32_t(R
 // here; the one left out is a reflection's, always 90 degrees.
 X86_EXTERN_FUNC(__imp__sub_00027113);
 X86_FUNC(sub_00027113) {
-    static bool large = false;  // the view under way
     uint32_t caller = R32(ctx.esp);
     bool view = caller == 0x0003369Bu;
-    if (view) large = Large(ctx.ebx);
+    if (view) g_large = Large(ctx.ebx);
     bool pass = caller == 0x00032985u || caller == 0x00032B7Au || caller == 0x00032BFDu;
-    if (large && (view || pass) && !R32(ctx.esp + 16)) {
+    if (g_large && (view || pass) && !R32(ctx.esp + 16)) {
         float fov = ReadFloat(ctx.esp + 12), far_plane = ReadFloat(ctx.ecx + 0x8C);
         uint32_t percent = std::clamp(g_options.field_of_view, 80u, 150u), further = std::min(g_options.draw_distance, 3u);
         if (percent != 100 && widescreen::InPlay() && fov > 0 && fov < 3.1f) {
@@ -47,4 +48,18 @@ X86_FUNC(sub_00027113) {
         }
     }
     __imp__sub_00027113(ctx, base);
+}
+
+// Picks the model of a node with levels of detail (thiscall, the camera's distance; ret 4): +0xE0 to +0xE4 point to
+// levels of a near, a far (0 without end) and a model. Past the last one's far there is none: whole squares of land come
+// in that way, well inside the far plane. A longer draw distance brings the node nearer for this, but not to before its
+// first level.
+X86_EXTERN_FUNC(__imp__sub_0002F047);
+X86_FUNC(sub_0002F047) {
+    uint32_t further = std::min(g_options.draw_distance, 3u), level = R32(ctx.ecx + 0xE0);
+    if (further && g_large && level && level < R32(ctx.ecx + 0xE4)) {
+        float distance = ReadFloat(ctx.esp + 4), nearest = ReadFloat(R32(level));
+        WriteFloat(ctx.esp + 4, std::max(distance / float(1u << further), std::min(distance, nearest)));
+    }
+    __imp__sub_0002F047(ctx, base);
 }

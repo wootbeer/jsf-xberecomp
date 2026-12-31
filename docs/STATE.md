@@ -75,6 +75,8 @@
   arrow is known where the game shows it (0x1219BD from 0x122432), bracket or
   not, and the parts of its model with it (children +0x14, world place +0x38).
   The arcs +0x88/+0x8C go with the bracket, +0x90/+0x94 with the arrow.
+- The target's name (a CTextField, one node a string) goes with the display
+  below it. A marker is never the frame of the 3D ship drawn in that display.
 - Menu text (`src/game/text.cpp`): the XDK font class's draw, 0x1D1800, loses
   the outer half texel of each letter (lines under the text at high resolution).
 - Known, as in jsfrecomp: the sun's glow goes out near the wide screen's
@@ -108,6 +110,10 @@ All off, or as the original, at first; F10. `src/common/options.h` has them.
   moving thing about the middle. Pretransformed 2D (glows) stays flat.
 - `src/game/view.cpp`: field of view and draw distance, at the engine's
   camera setup (0x27113), for large views only.
+  Draw distance also stretches the levels of detail (0x2F047): past its last
+  one a node, a square of land too, is not drawn. ORIGINAL keeps the game's.
+- The bombing reticle (CBombingPip, 0x130CC4) is where a bomb would land,
+  drawn with the HUD: over the ship when low is the game's own.
 - `src/game/cheats.cpp`: the ships are the engine's objects `_player` and
   `_player2`; NO DAMAGE is its script line, WEAPONS its RechargeWeapons. ALL
   MISSIONS answers the mission list's scripts alone, never the save; with it
@@ -116,8 +122,7 @@ All off, or as the original, at first; F10. `src/common/options.h` has them.
 - Volumes by what made the sound (`sound.cpp`): streams at 0x187280's four
   calls, Bink's buffer, the rest effects.
 - Controls, screenshots (F2), save backups, Add to Steam, `tools/package.py`.
-- Not brought over: LOD distance (JSF's SetBaseLODMultiplier stores a value
-  whose reader was not found), and what the owner left out: sun shafts, photo
+- Not brought over: what the owner left out: sun shafts, photo
   mode, music, mods, netplay and the like.
 
 ## What works (checked on Linux, in a cloud session)
