@@ -56,6 +56,10 @@
      when the GPU can't do them all, and gives way to the game's frames;
      replays assemble no vertices again. WHILE A SHADER IS BUILT is SHOW at
      first.
+  14. `gpu/state.h`, `render_thread.cpp`, `vertex.cpp`: a vertex buffer the
+     render thread reads from a copy keeps its own place in Assembled::mesh.
+     The copy's changes each frame, so interpolation found no partner for it
+     (the health bars, once changed, ran ahead of their marker).
 
 ## Loading and menu speed (not yet run on Windows)
 
@@ -86,8 +90,9 @@
   The arcs +0x88/+0x8C go with the bracket, +0x90/+0x94 with the arrow.
 - The target's name (a CTextField, one node a string) goes with the display
   below it. A marker is never the frame of the 3D ship drawn in that display.
-- Menu text (`src/game/text.cpp`): the XDK font class's draw, 0x1D1800, loses
-  the outer half texel of each letter (lines under the text at high resolution).
+- Text (`src/game/text.cpp`): the engine's text builder, 0x12C3B, makes each
+  letter as high as its cell in the font's texture; its bottom half texel is
+  left out (at high resolution the accents a row below showed as lines).
 - Known, as in jsfrecomp: the sun's glow goes out near the wide screen's
   sides, as the game takes it for off its 4:3 screen.
 

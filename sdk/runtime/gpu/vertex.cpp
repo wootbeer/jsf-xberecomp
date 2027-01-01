@@ -502,7 +502,9 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
     if (!RangeMapped(s, inputs, d)) return false;
 
     const auto& position = layout->inputs[size_t(regs[0])];
-    uint32_t mesh[4] = {StreamData(s.streams[size_t(position.stream)]), d.first_vertex, d.span, count};
+    // a copy is somewhere else each frame: it is known by what it is a copy of
+    const State::Stream& placed = s.streams[size_t(position.stream)];
+    uint32_t mesh[4] = {placed.from ? placed.from + placed.offset : StreamData(placed), d.first_vertex, d.span, count};
     out.mesh = Hash(mesh, sizeof(mesh));
 
     // the guest's own vertices when the input assembler can read every element of them

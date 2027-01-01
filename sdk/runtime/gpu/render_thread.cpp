@@ -573,7 +573,10 @@ private:
         for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
         Delta(&sent_.palettes, &palettes, sizeof(palettes));
         auto streams = s.streams;
-        for (size_t i = 0; i < streams.size(); i++) streams[i].vb = copied_[i] ? copied_[i] : Header(streams[i].vb);
+        for (size_t i = 0; i < streams.size(); i++) {
+            if (copied_[i]) streams[i].from = refilled_.find(streams[i].vb)->second.from;
+            streams[i].vb = copied_[i] ? copied_[i] : Header(streams[i].vb);
+        }
         Delta(&sent_.streams, &streams, sizeof(streams));
         Surface rt = s.rt, zs = s.zs;
         rt.header = Header(rt.header);

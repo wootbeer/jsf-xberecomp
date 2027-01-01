@@ -178,6 +178,7 @@ struct State {
         uint32_t vb = 0;  // guest D3DVertexBuffer
         uint32_t stride = 0;
         uint32_t offset = 0;  // of its first vertex in the buffer
+        uint32_t from = 0;    // where the title has the buffer's memory, when vb is the render thread's copy of it
     };
     std::array<Stream, 16> streams{};
     uint32_t index_buffer = 0, index_data = 0, base_vertex = 0;
