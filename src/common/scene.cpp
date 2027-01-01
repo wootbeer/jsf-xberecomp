@@ -334,8 +334,8 @@ bool Scene::Bound(gpu::RenderContext& ctx, const gpu::State& s, gpu::TargetBase*
 
 void Scene::Shift(const DrawInfo& d, float (&view)[4]) const {
     if (failed_ || !Smooths() || !d.scene || !d.still) return;
-    view[0] += Halton(step_ % kSteps + 1, 2) - 0.5f;
-    view[1] += Halton(step_ % kSteps + 1, 3) - 0.5f;
+    view[0] += Halton(step_[replay_] % kSteps + 1, 2) - 0.5f;
+    view[1] += Halton(step_[replay_] % kSteps + 1, 3) - 0.5f;
 }
 
 void Scene::Occlusion(gpu::RenderContext& ctx, gpu::TargetBase& rt, gpu::TargetBase& ds, const View& v) {
@@ -454,6 +454,6 @@ gpu::TargetBase* Scene::Drawn(gpu::RenderContext& ctx, bool replay, std::vector<
             for (Past& p : of) p.views.clear();
     if (!replay_) last_[Now().parts % kParts] = views;
     Now().EndPart();
-    step_++;
+    step_[replay_]++;
     return rt;
 }

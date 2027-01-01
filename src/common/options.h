@@ -34,6 +34,8 @@ struct Options {
     uint32_t voice_volume = 100;
     uint32_t movie_volume = 100;   // movies and scenes
     uint32_t effects_volume = 100;
+    uint32_t sub_bass = 0;   // the bass lifted in the stereo mix: 0 off, 1 all but the music's, 2 all, 3 the music's
+    uint32_t head_size = 2;  // 0 smallest to 4 largest, 2 the original's
     uint32_t night_mode = 0;  // loud and quiet evened out: 0 off, 1 light, 2 strong
     // controls
     uint32_t vibration = 100;      // percent

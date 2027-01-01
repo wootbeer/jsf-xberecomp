@@ -15,12 +15,14 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "app/app.h"
@@ -28,6 +30,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/capture.h"
+#include "gpu/display_clock.h"
 #include "gpu/render_hooks.h"
 #include "gpu/simple_dirty.h"
 #include "kernel/kernel.h"
@@ -43,6 +46,10 @@ constexpr uint32_t kBatchCommands = 64;
 // resource headers the render thread reads: common, data, lock, format, size
 constexpr uint32_t kHeaderBytes = 20, kHeaderSlot = 32;
 constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a copy is renewed after half a ring
+
+// Vertex buffers the title fills again every frame (its gauges): drawn from copies, or it would wait at each refill for
+// all of the frame before to be drawn. A quarter of the ring a frame, for up to three are drawn from at once
+constexpr uint32_t kCopyRing = 1u << 20, kMostCopied = 16u << 10, kMostCopiedIndices = 4096;
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
@@ -99,6 +106,8 @@ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
 }
 
 using Clock = std::chrono::steady_clock;
+using Seconds = std::chrono::duration<double>;
+Clock::duration Ticks(Seconds s) { return std::chrono::duration_cast<Clock::duration>(s); }
 uint64_t Ns(Clock::time_point t) { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
 
 class Threaded final : public Backend {
@@ -108,6 +117,8 @@ public:
         : inner_(std::move(inner)), live_(live), renderer_(renderer), ranges_(StateRanges()) {
         ring_ = mem::AllocSystem(kHeaderRing, 64);
         mem::LeaveOut(kHeaderRing);
+        copies_ = mem::AllocSystem(kCopyRing, 64);
+        mem::LeaveOut(kCopyRing);
         cur_ = NewBatch();
         std::thread([this] { Run(); }).detach();
     }
@@ -134,6 +145,7 @@ public:
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         if (g_calls) NoteDraw(s, prim, count);
         auto t = Clock::now();
+        if (!refilled_.empty()) CopyRefilled(s, start, count, indices);
         SendState(s);
         Cmd c{Op::Draw};
         c.a = prim;
@@ -146,7 +158,9 @@ public:
         cur_->cmds.push_back(c);
         for (uint32_t tex : s.textures) Use(tex);
         for (uint32_t pal : s.palettes) Use(pal);
-        for (const auto& st : s.streams) Use(st.vb);
+        for (size_t i = 0; i < s.streams.size(); i++)
+            if (!copied_[i]) Use(s.streams[i].vb);
+        copied_ = {};
         Use(s.rt.header);
         Use(s.zs.header);
         Written(s.rt);
@@ -224,6 +238,10 @@ public:
             g_calls.Open(g_capture_dir);
         }
         auto t = Clock::now();
+        // what the title waits for is not to wait for the display too
+        if (!cur_->cmds.empty()) Submit();
+        copied_bytes_ = 0;
+        copied_frame_++;
         Cmd c{Op::Present};
         c.a = capture;
         c.f = app::FrameAspect();
@@ -236,8 +254,8 @@ public:
         // the title records one frame while the one before it draws, on the GPU too: a GPU bound frame rate then paces
         // the game like a frame rate cap, and the frame times the game measures match the frames shown
         title_waits_ = true;
-        auto waits = Clock::now();
         Wait(last_present_, WaitFor::Frame, nullptr);
+        auto waits = Clock::now();
         uint64_t shown = presents_ ? shown_[(presents_ - 1) % shown_.size()].load() : 0;
         if (shown) inner_->WaitGpuFrame(shown - 1);
         title_waited_ += Ns(waits);
@@ -305,7 +323,9 @@ public:
     }
     void WaitResource(uint32_t resource) override {
         auto it = last_use_.find(resource);
-        if (it != last_use_.end()) Wait(it->second, WaitFor::Resource, "resource");
+        if (it == last_use_.end() || it->second <= done_.load()) return;
+        if ((kernel::R32(resource) & 0x70000) == 0) refilled_.try_emplace(resource);
+        Wait(it->second, WaitFor::Resource, "resource");
     }
 
 private:
@@ -378,7 +398,7 @@ private:
 
     // the new renderer starts without the old one's targets: nothing it holds is newer than guest memory
     void Restarted() {
-        inner_presents_ = 0;
+        inner_presents_ = gpu_presents_ = 0;
         for (auto& n : shown_) n = 0;
         if (!ramp_.empty()) inner_->SetGamma(ramp_.data());
         written_.clear();
@@ -455,6 +475,57 @@ private:
         return c.at;
     }
 
+    struct Refilled {
+        uint64_t frame = 0;                          // of its last copy, 0 for none
+        uint32_t from = 0, at = 0, bytes = 0, header = 0;  // copied from and to, and the header of the copy
+    };
+
+    // copied_: for each stream of the draw that is of a refilled buffer, a header of its vertices as they are now
+    void CopyRefilled(const State& s, uint32_t start, uint32_t count, const uint8_t* indices) {
+        uint64_t end = 0;  // of the vertices the draw reads
+        for (size_t i = 0; i < s.streams.size(); i++) {
+            const State::Stream& st = s.streams[i];
+            if (!st.vb || !st.stride) continue;
+            auto it = refilled_.find(st.vb);
+            if (it == refilled_.end()) continue;
+            if (!end) {
+                if (indices && count > kMostCopiedIndices) return;
+                for (uint32_t k = 0; indices && k < count; k++) {
+                    uint16_t v;
+                    std::memcpy(&v, indices + size_t(k) * 2, 2);
+                    end = std::max<uint64_t>(end, uint64_t(v) + s.base_vertex + 1);
+                }
+                if (!indices) end = uint64_t(start) + count;
+            }
+            copied_[i] = CopyOf(it->second, st, end);
+        }
+    }
+
+    uint32_t CopyOf(Refilled& r, const State::Stream& st, uint64_t end) {
+        uint32_t head[3];  // a vertex buffer's header
+        std::memcpy(head, kernel::HostPtr(st.vb), sizeof(head));
+        if ((head[0] & 0x70000) || !copies_ || end > kMostCopied || st.offset > kMostCopied) return 0;
+        uint32_t bytes = uint32_t(st.offset + end * st.stride);
+        uint32_t from = mem::VirtualFromPhysical(head[1]);
+        if (!bytes || bytes > kMostCopied || uint64_t(from) + bytes > 0x100000000ull) return 0;
+        for (uint32_t p = from & ~0xFFFu; p < from + bytes; p += 0x1000)
+            if (!mem::IsCommitted(p)) return 0;
+        const void* now = kernel::HostPtr(from);
+        // several draws and passes of the same vertices find them in one place
+        if (r.frame == copied_frame_ && r.from == from && bytes <= r.bytes && !std::memcmp(kernel::HostPtr(r.at), now, bytes))
+            return r.header;
+        uint32_t size = (bytes + 63) & ~63u;
+        if (copied_bytes_ + size > kCopyRing / 4) return 0;
+        if (copies_pos_ + size > kCopyRing) copies_pos_ = 0;
+        uint32_t at = copies_ + copies_pos_;
+        copies_pos_ += size;
+        copied_bytes_ += size;
+        std::memcpy(kernel::HostPtr(at), now, bytes);
+        head[1] = at;
+        r = {copied_frame_, from, at, bytes, Scratch(head, sizeof(head))};
+        return r.header;
+    }
+
     // a field of the render thread's State, when it differs from what was sent
     void Delta(const void* field, const void* value, size_t n) {
         uint8_t* sent = reinterpret_cast<uint8_t*>(&sent_) + At(sent_, field);
@@ -502,7 +573,7 @@ private:
         for (size_t i = 0; i < 4; i++) palettes[i] = Header(s.palettes[i]);
         Delta(&sent_.palettes, &palettes, sizeof(palettes));
         auto streams = s.streams;
-        for (auto& st : streams) st.vb = Header(st.vb);
+        for (size_t i = 0; i < streams.size(); i++) streams[i].vb = copied_[i] ? copied_[i] : Header(streams[i].vb);
         Delta(&sent_.streams, &streams, sizeof(streams));
         Surface rt = s.rt, zs = s.zs;
         rt.header = Header(rt.header);
@@ -556,6 +627,7 @@ private:
             done_cv_.wait(lock, [&] { return done_.load() >= id; });
         }
         uint64_t ns = Ns(t);
+        title_waited_ += ns;
         g_perf_wait_ns += ns;
         g_perf_wait_kind_ns[size_t(kind)] += ns;
         if (why) {
@@ -574,7 +646,7 @@ private:
             {
                 std::unique_lock lock(m_);
                 auto ready = [&] { return stop_ || !queue_.empty(); };
-                if (playing_) cv_.wait_until(lock, slot_ - replay_cost_ - kWakeEarly, ready);
+                if (playing_) cv_.wait_until(lock, Begins() - kWakeEarly, ready);
                 else cv_.wait(lock, ready);
                 if (!queue_.empty()) {
                     b = queue_.front();
@@ -584,7 +656,7 @@ private:
                 }
             }
             if (!b) {
-                if (Due()) Play();
+                if (Due(true)) Play();
                 else std::this_thread::yield();
                 continue;
             }
@@ -593,7 +665,10 @@ private:
             auto began = Clock::now();
             other_ = {};
             for (const Cmd& c : b->cmds) {
-                if (Due()) Play();
+                if (Due() && TitleHadTurn(Clock::now() - began - other_)) {
+                    Play();
+                    turn_ = work_ + (Clock::now() - began - other_);
+                }
                 Execute(*b, c);
             }
             work_ += Clock::now() - began - other_;
@@ -641,15 +716,21 @@ private:
     }
 
     void PresentInner(const Surface& front) {
+        auto began = Clock::now();
         inner_->Present(front);
         inner_presents_++;
+        auto took = Clock::now() - began;
+        pace_.present += took;
+        pace_.longest = std::max(pace_.longest, took);
+        pace_.pictures++;
     }
 
     // the title's present
     void PresentFrame(const Cmd& c) {
         auto began = Clock::now();
+        g_title_frames++;
         title_cost_ += (std::min<Clock::duration>(work_, kLongestFrame) - title_cost_) / 8;
-        work_ = {};
+        work_ = turn_ = {};
         // F3 saves whole frames as the title made them
         if (c.a) capturing_ = 3;
         else if (capturing_) capturing_--;
@@ -660,6 +741,7 @@ private:
             eyes_ = 1;
         }
         std::chrono::nanoseconds waited(title_waited_.exchange(0));
+        pace_.waited += waited;
         bool holds = rate > 0 && g_render_hooks->Holds() != RenderHooks::Hold::No;
         if (!holds && HeldOff(waited, rate > 0)) rate = 0;
         bool keep = rate > 0 || eyes_ > 1, kept = keep_ && keep;
@@ -694,8 +776,8 @@ private:
         draws_ = 0;
     }
 
-    // Replays must not slow the title down: where it often has to wait for a frame to be drawn, there are none for a while,
-    // longer each time it comes to that again
+    // Replays must not slow the title down: where it often is late for having waited for a frame to be drawn, there are
+    // none for a while, longer each time it comes to that again. A wait it has the time for is no harm
     bool HeldOff(Clock::duration waited, bool wanted) {
         auto now = Clock::now();
         if (!wanted) {
@@ -704,10 +786,22 @@ private:
             held_until_ = {};
             return false;
         }
+        // a stage being loaded, and its first frames with all there is to make, tell nothing of the time there will be
+        if (now - std::exchange(judged_, now) > kLongestFrame) judge_from_ = now + kSettles;
         if (now < held_until_) return true;
+        if (now < judge_from_) {
+            late_ = 0;
+            return false;
+        }
         if (held_until_ != Clock::time_point{} && now > held_until_ + 4 * hold_) hold_ = kShortestHold;
-        late_ += ((waited > kLate ? 1.0f : 0.0f) - late_) / 32;
+        late_ += ((waited > kLate && app::TitleBehind() ? 1.0f : 0.0f) - late_) / 32;
         if (late_ < 0.25f) return false;
+        // fewer of them may do
+        if (playing_ && stride_ < MostStride()) {
+            late_ = 0;
+            missed_ = 1;
+            return false;
+        }
         LOGI("replays: the title waits for its drawing, none for %lld s",
              (long long)std::chrono::duration_cast<std::chrono::seconds>(hold_).count());
         late_ = 0;
@@ -716,53 +810,222 @@ private:
         return true;
     }
 
-    // when the frame just kept plays: from about now on, for as long as the title's frames are apart. Both follow the
-    // title's presents slowly, so their jitter does not show
+    // when the frame just kept plays: from the first picture that can still be begun on, for as long as the title's frames
+    // are apart. Both follow the title's presents slowly, so their jitter does not show
     void Schedule(float rate) {
         auto now = Clock::now();
-        std::chrono::duration<double> apart = now - last_kept_;
+        ReadDisplay(rate);
+        Seconds apart = now - last_kept_;
         last_kept_ = now;
-        if (apart > kShortestFrame && apart < kLongestFrame) period_ += (apart - period_) * 0.1;
-        auto ideal = frame_start_ + std::chrono::duration_cast<Clock::duration>(period_);
-        std::chrono::duration<double> late = now + kCushion - ideal;
-        if (std::abs(late.count()) > period_.count() / 2) ideal = now;
-        else ideal += std::chrono::duration_cast<Clock::duration>(late * 0.1);
+        if (apart > kShortestFrame && apart < kLongestFrame) {
+            // the title goes at another rate: not one long frame, nor short ones after it
+            other_rate_ = std::abs(apart / period_ - 1) > 0.3 ? other_rate_ + 1 : 0;
+            other_period_ += (apart - other_period_) / std::max(other_rate_, 1);
+            if (other_rate_ >= 8) {
+                period_ = other_period_;
+                other_rate_ = 0;
+            }
+        }
+        auto ideal = frame_start_ + Ticks(period_);
+        Seconds late = now + (slot_ - Begins()) + kCushion - ideal;
+        if (std::abs(late.count()) > period_.count() / 2) {
+            ideal += Ticks(late);
+        } else {
+            ideal += Ticks(late * 0.05);
+            period_ += late * 0.001;
+        }
         frame_start_ = ideal;
-        step_ = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / rate));
-        if (slot_ < now - step_) slot_ = now;
+        if (slot_ < now) slot_ = OnDisplay(now + step_ / 2 + replay_cost_);
         playing_ = true;
-        // replays get what the title's own drawing leaves of a frame's time
-        budget_ = std::chrono::duration_cast<Clock::duration>(period_) - title_cost_ - kSpare;
+        // replays get what the title's own drawing leaves of a frame's time, and what the frame before left of its own:
+        // some have a picture more than others
+        auto room = Ticks(Even()) - title_cost_ - kSpare;
+        ReadGpu();
+        SetStride(room);
+        budget_ = std::clamp(budget_, -replay_cost_, replay_cost_) + room;
         if (budget_ < replay_cost_) {
             replays_ = false;
             replay_cost_ -= replay_cost_ / 64;  // to be tried again
         }
+        LogPace();
     }
 
-    // the title's own frames come first: nothing between them while it waits for one
-    bool Due() const { return playing_ && !title_waits_ && Clock::now() >= slot_ - replay_cost_; }
+    // What a picture is for the GPU, where the renderer tells: over what all of them took, the title's own frames too
+    void ReadGpu() {
+        gpu_frames_++;
+        if (gpu_frames_ < kGpuFrames) return;
+        double ms = inner_->GpuTime();
+        uint32_t drawn = gpu_frames_ + uint32_t(inner_presents_ - gpu_presents_);
+        gpu_cost_ = Seconds(ms / 1000 / drawn);
+        pace_.gpu += ms;
+        gpu_presents_ = inner_presents_;
+        gpu_frames_ = 0;
+    }
+
+    // The display's times: its own where they are known, else as many a second as its mode has, from any time on
+    void ReadDisplay(float rate) {
+        bool vsync = app::Get().vsync;
+        DisplayTimes d = vsync ? GetDisplayTimes() : DisplayTimes{};
+        if (d.known && std::abs(d.apart.count() * rate - 1) < 0.05) {
+            display_at_ = d.at;
+            display_apart_ = d.apart;
+        } else {
+            d.known = false;
+            display_apart_ = Seconds(1.0 / rate);
+        }
+        display_known_ = d.known;
+        vsync_ = vsync;
+        step_ = Ticks(display_apart_);
+    }
+
+    // the display's time nearest to t
+    Clock::time_point OnDisplay(Clock::time_point t) const {
+        Seconds since = t - display_at_;
+        return display_at_ + Ticks(display_apart_ * std::round(since / display_apart_));
+    }
+
+    // With vsync a picture is up from the display's next time on after its present, one for each: that of slot_ is presented
+    // right after the time before, which leaves the GPU all of what is between them
+    Clock::time_point PresentsAt() const { return vsync_ ? slot_ - step_ + std::min<Clock::duration>(kAfter, step_ / 4) : slot_; }
+    Clock::time_point Begins() const { return PresentsAt() - replay_cost_; }
+
+    // A picture has been presented for slot_. One too late for it is up a time later, and with vsync so are those after it:
+    // the motion stays even, and the next late one has the time to spare. Only when they get further behind is one left out
+    void Presented(Clock::time_point at) {
+        auto next = OnDisplay(at + step_ / 2);
+        if (vsync_ && stride_ == 1) next = std::max(next, OnDisplay(up_ + step_));
+        up_ = next;
+        int behind = std::max(int(std::lround(Seconds(up_ - slot_) / display_apart_)), 0);
+        if (behind > behind_) {
+            pace_.late++;
+            left_out_ = true;
+        }
+        behind_ = behind;
+    }
+
+    // a line in the log now and then: what the pictures came to
+    void LogPace() {
+        auto now = Clock::now();
+        if (pace_.since == Clock::time_point{} || now - pace_.since > 2 * kLogEvery) pace_ = {now};
+        if (now - pace_.since < kLogEvery) return;
+        using Ms = std::chrono::duration<double, std::milli>;
+        double gpu = pace_.gpu;
+        char busy[32] = "";
+        if (gpu > 0) std::snprintf(busy, sizeof(busy), ", GPU %.0f%% busy", gpu / Ms(now - pace_.since).count() * 100);
+        LOGI("replays: %.1f pictures a second, one for every %u of the display's %.2f (%s), %u late, %u left out, %.1f ms each, "
+             "%.1f for the GPU, the title's drawing %.1f of %.1f, presents %.2f, longest %.1f, the title waited %.1f, missed %.2f, "
+             "calm %u of %u%s",
+             pace_.pictures / Seconds(now - pace_.since).count(), stride_, 1 / display_apart_.count(),
+             display_known_ ? "measured" : "by its mode", pace_.late, pace_.left_out, Ms(replay_cost_).count(), Ms(gpu_cost_).count(),
+             Ms(title_cost_).count(), Ms(period_).count(), Ms(pace_.present).count() / std::max(pace_.pictures, 1u),
+             Ms(pace_.longest).count(), Ms(pace_.waited) / (now - pace_.since) * period_ / Ms(1), missed_, calm_, calm_wanted_, busy);
+        pace_ = {now};
+    }
+
+    uint32_t MostStride() const { return std::max(uint32_t(period_ * 0.9 / step_), 1u); }
+
+    // Where there is no time for a picture at each of the display's times, there is one at every second or third: a few
+    // left out here and there are seen as jitter. So too where they are left out for longer than the costs tell of (the
+    // GPU's). Back to more only once there has been time to spare for a while, longer each time that was too soon
+    // The GPU's time has its waits for the display in it where there is a picture for each of its times, twice what the
+    // drawing takes: it tells whether there is time for more, but for fewer the title has to come late too
+    void SetStride(Clock::duration room) {
+        bool held_up = late_ > kHeldUp;
+        auto fits = [&](uint32_t n, double part) {
+            double pictures = Even() / Seconds(step_ * n);
+            return Seconds(replay_cost_).count() * pictures <= Seconds(room).count() * part &&
+                   ((n >= stride_ && !held_up) || gpu_cost_ * (n < stride_ ? kBusier : 1.0) * (pictures + 1) <= Even() * kGpuPart * part);
+        };
+        // still more than one for each of the title's frames, or its own pictures come between
+        uint32_t most = MostStride(), n = 1, was = stride_;
+        while (n < most && !fits(n, 1)) n++;
+        // a few long frames are over before it would tell
+        tight_ = n > stride_ ? tight_ + 1 : 0;
+        if (tight_ < kTightFrames) n = std::min(n, stride_);
+        missed_ += ((std::exchange(left_out_, false) ? 1.0f : 0.0f) - missed_) / 32;
+        float missed = missed_;
+        if (missed_ > kMissed && stride_ < most) n = std::max(n, stride_ + 1);
+        if (stride_ > most) stride_ = most;
+        since_ = std::min(since_ + 1, kLongestCalm);
+        if (n > stride_) {
+            if (since_ < 2 * kCalmFrames) calm_wanted_ = std::min(calm_wanted_ * 2, kLongestCalm);
+            stride_ = n;
+            calm_ = 0;
+            missed_ = 0;
+        } else if (n < stride_ && fits(stride_ - 1, 0.95) && missed_ < kMissed / 2) {
+            if (++calm_ > calm_wanted_) {
+                stride_--;
+                calm_ = since_ = 0;
+                missed_ = 0;
+            }
+        } else {
+            calm_ -= calm_ / 8;  // one late picture is not all of it over again
+        }
+        if (stride_ == 1 && since_ == kLongestCalm) calm_wanted_ = kCalmFrames;
+        using Ms = std::chrono::duration<double, std::milli>;
+        if (stride_ != was) {
+            LOG_FIRST(64, "replays: one for every %u of the display's times: %.1f ms each, %.1f for the GPU, the title's drawing %.1f "
+                      "of %.1f, late %.2f, missed %.2f",
+                      stride_, Ms(replay_cost_).count(), Ms(gpu_cost_).count(), Ms(title_cost_).count(), Ms(period_).count(),
+                      late_, missed);
+        }
+    }
+
+    // the title's own frames come first: nothing between them while it waits for one to be drawn. idle: none is left to
+    // draw, it waits for the GPU
+    bool Due(bool idle = false) const {
+        return playing_ && (idle || !title_waits_ || stride_ == 1) && Clock::now() >= Begins();
+    }
+
+    // Where the pictures take all the time there is, one is always due: the title's drawing still gets its part of the time
+    // between two of them, or the game would go slowly
+    bool TitleHadTurn(Clock::duration batch) const {
+        return work_ + batch - turn_ >= Ticks(title_cost_ * (Seconds(step_ * stride_) / Even()));
+    }
+
+    // the title's frame as long as it should be: what there is time for is not to grow as the title falls behind
+    Seconds Even() const {
+        Seconds asked = app::TitlePeriod();
+        return asked.count() > 0 ? std::min(period_, asked) : period_;
+    }
 
     // shows the picture for the display's next time
     void Play() {
         RenderHooks::Hold hold = g_render_hooks->Holds();
         if (hold == RenderHooks::Hold::Now) return PlayHeld();
-        double t = std::chrono::duration<double>(slot_ - frame_start_) / period_;
+        double t = Seconds(slot_ - frame_start_) / period_;
         auto began = Clock::now();
-        if (!replays_ || t > 0.98) {
-            // the title's own picture, up until its next frame
-            if (hold == RenderHooks::Hold::No || !played_shown_) ShowOwn();
-            playing_ = hold != RenderHooks::Hold::No;  // goes on to see the hold begin
+        if (!replays_ || t > 1 + kBeyond || std::abs(t - 1) < 0.02) {
+            // the title's own picture, unless one is up that is as good
+            while (replays_ && Clock::now() < PresentsAt()) std::this_thread::yield();
+            if (!played_shown_ || (hold == RenderHooks::Hold::No && shown_at_ != 1)) ShowOwn();
+            shown_at_ = 1;
+            // its next frame is late, or not to be waited for with pictures. Goes on to see a hold begin
+            playing_ = hold != RenderHooks::Hold::No || (replays_ && t < 1 + kBeyond);
             played_shown_ = true;
-        } else if (budget_ >= replay_cost_) {
-            Clock::duration cost = Show(float(std::max(t, 0.0)), slot_);
+        } else if (budget_ <= Clock::duration::zero()) {
+            left_out_ = true;
+            pace_.left_out++;
+        } else {
+            shown_at_ = std::max(t, -kBeyond);
+            Clock::duration cost = Show(float(shown_at_), PresentsAt());
             budget_ -= cost;
             replay_cost_ += (std::min<Clock::duration>(cost, kLongestFrame) - replay_cost_) / 8;
             played_shown_ = true;
         }
-        // times that have gone by are left out, and the title's own drawing gets as long as a replay took
-        slot_ += step_;
-        auto earliest = Clock::now() + 2 * replay_cost_;
-        if (slot_ < earliest) slot_ += step_ * ((earliest - slot_) / step_ + 1);
+        slot_ = OnDisplay(slot_ + step_ * stride_);
+        // without vsync a picture is up at once, and times there is no longer a picture to be had for are left out
+        auto now = Clock::now();
+        if (now > slot_ + (vsync_ ? step_ : Clock::duration::zero()) * kMostBehind) {
+            slot_ = OnDisplay(now + step_ / 2 + replay_cost_);
+            left_out_ = true;
+            pace_.left_out++;
+        } else if (behind_ > kMostBehind) {
+            slot_ = OnDisplay(slot_ + step_ * (behind_ - 1));
+            behind_ = 1;  // or, with no picture presented next, this comes again and again
+            left_out_ = true;
+            pace_.left_out++;
+        }
         other_ += Clock::now() - began;
     }
 
@@ -786,7 +1049,9 @@ private:
         }
         auto cost = Clock::now() - began;
         while (Clock::now() < when) std::this_thread::yield();
+        auto at = Clock::now();
         PresentInner(played_.front);
+        Presented(at);
         g_render_hooks->EndReplay();
         return cost;
     }
@@ -794,13 +1059,18 @@ private:
     // the kept frame as the title made it, but for the eyes
     void ShowOwn() {
         if (eyes_ > 1) Show(1, {});
-        else PresentInner(played_.front);
+        else {
+            auto at = Clock::now();
+            PresentInner(played_.front);
+            Presented(at);
+        }
     }
 
     // the kept frame's draws, clears and hooks' commands. What moves data to and from the title's memory was done the first time
     void Replay() {
         replay_state_ = played_.start;
         uint32_t draw = 0;
+        g_replaying = true;
         for (const Batch* b : played_.batches) {
             for (const Cmd& c : b->cmds) {
                 const uint8_t* data = b->bytes.data() + c.data;
@@ -818,6 +1088,7 @@ private:
                 }
             }
         }
+        g_replaying = false;
     }
 
     static void ApplyState(State& state, const Batch& b, const Cmd& c) {
@@ -878,6 +1149,10 @@ private:
     };
     std::array<Recent<HeaderCopy>, 64> recent_headers_{};
     std::array<Recent<uint64_t>, 64> recent_uses_{};
+    std::unordered_map<uint32_t, Refilled> refilled_;  // by header: those the title has waited for
+    std::array<uint32_t, 16> copied_{};                // CopyRefilled's, for the draw under way
+    uint32_t copies_ = 0, copies_pos_ = 0, copied_bytes_ = 0;
+    uint64_t copied_frame_ = 1;
     uint32_t ring_ = 0;
     uint64_t ring_pos_ = 0;
     Batch* cur_ = nullptr;
@@ -898,17 +1173,31 @@ private:
     State state_;
     uint64_t presents_done_ = 0, inner_presents_ = 0;
     static constexpr std::chrono::milliseconds kShortestFrame{8}, kLongestFrame{100}, kCushion{2}, kWakeEarly{2},
-        kSpare{2};
+        kSpare{1}, kAfter{1};
+    static constexpr std::chrono::seconds kLogEvery{10};
+    static constexpr double kBeyond = 0.25;  // of a frame, before and after it: what the hooks go on for
+    static constexpr int kMostBehind = 2;    // of the display's times
+    static constexpr uint32_t kCalmFrames = 60, kTightFrames = 8, kLongestCalm = 900;
+    static constexpr float kMissed = 0.25f;  // of the title's frames with a late picture: too many are asked for
+    static constexpr uint32_t kGpuFrames = 15;     // of the title's, for each reading of the GPU's time
+    static constexpr double kGpuPart = 0.94;       // of its time at most: past that pictures wait for it
+    // What a picture takes with one more at each of the title's frames, of what it takes now: with less to do the GPU
+    // slows its clock, and the title's own frames are more of the mean. Measured 0.75 to 0.85
+    static constexpr double kBusier = 0.8;
     static constexpr size_t kTapeBatches = 4096;
     static constexpr std::chrono::milliseconds kLate{2};
     static constexpr Clock::duration kShortestHold = std::chrono::seconds(4), kLongestHold = std::chrono::seconds(64);
+    static constexpr float kHeldUp = 0.05f;
     float late_ = 0;  // how much of the title's frames
     Clock::duration hold_ = kShortestHold;
     Clock::time_point held_until_{};
+    static constexpr std::chrono::seconds kSettles{2};
+    Clock::time_point judged_{}, judge_from_{};  // the title's last frame, and from when on they count
     bool keep_ = false;     // the frame under way goes to tape_
     bool playing_ = false;  // played_ has pictures left to show
     bool replays_ = false;  // and the hooks can make them
     bool played_shown_ = false;  // one of them has been
+    double shown_at_ = 1;        // the time it was for
     int capturing_ = 0;     // presents left that show the title's own frames
     Tape tape_, played_;
     std::vector<Batch*> retired_;  // to be freed once no command of theirs runs
@@ -918,7 +1207,30 @@ private:
     Clock::time_point last_kept_, frame_start_, slot_;  // slot_: the display's next time
     std::chrono::duration<double> period_{1.0 / 60};
     Clock::duration step_{}, replay_cost_{};
+    uint32_t stride_ = 1;  // a picture at every how many of the display's times
+    uint32_t tight_ = 0;  // frames in a row with no time for as many as there are
+    uint32_t calm_ = 0, calm_wanted_ = kCalmFrames;  // frames with time for more, and how many it takes
+    uint32_t since_ = kLongestCalm;  // frames since there were more
+    bool left_out_ = false;          // one of the display's times, in this frame, or missed
+    float missed_ = 0;               // how much of the frames had one
+    bool vsync_ = false, display_known_ = false;
+    Clock::time_point display_at_{};  // one of the display's times
+    Seconds display_apart_{1.0 / 60};
+    Clock::time_point up_{};  // from when on the last picture is up, as far as this thread can tell
+    int behind_ = 0;          // how many of the display's times after its own
+    int other_rate_ = 0;      // the title's last frames that were not period_ apart, and what they were on average
+    Seconds other_period_{};
+    struct Pace {
+        Clock::time_point since{};
+        uint32_t pictures = 0, late = 0, left_out = 0;
+        Clock::duration present{}, longest{}, waited{};
+        double gpu = 0;  // ms
+    } pace_;
     Clock::duration work_{}, other_{};  // this frame's drawing, and what this batch did besides
+    Clock::duration turn_{};            // of work_, what was done when the last picture was shown
+    Seconds gpu_cost_{};                // 0 when not known
+    uint32_t gpu_frames_ = 0;
+    uint64_t gpu_presents_ = 0;
     Clock::duration title_cost_{}, budget_{};
 
     std::mutex m_;

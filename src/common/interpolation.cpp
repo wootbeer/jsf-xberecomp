@@ -29,6 +29,7 @@ namespace {
 constexpr uint32_t kView = 2, kProjection = 3, kWorld = 256;  // State::transforms
 constexpr size_t kPositionRow = 150;  // State::vsc: x, y, z and w of the position, in all 12 of the game's programs
 constexpr uint64_t kReplayTarget = 1ull << 33;  // of a target's key, between its address and its size
+constexpr float kBeyond = 0.25f;  // of the way between two frames, on along it: for a time just before or after them
 constexpr uint32_t kSlowestDisplay = 75;        // no pictures between for one this slow
 
 // a Direct3D matrix the other way round
@@ -196,10 +197,11 @@ bool Interpolator::Geometry(const gpu::State& s, gpu::Assembled& a) {
     if (draw_ < 0) return !replaying_;
     if (replaying_) {
         if (next_ >= end_) return false;
-        const Draw& d = kept_->draws[next_++];
+        Draw& d = kept_->draws[next_++];
         draw_ = next_ - 1;
         part_ = d.part;
         CopyLayout(d.geometry, a);
+        a.unit_texcoords = &d.unit_texcoords;
         // the renderers ask only whether there are any
         if (d.converted == a.vertices.empty()) a.vertices.resize(d.converted ? 1 : 0);
         return true;
@@ -209,6 +211,7 @@ bool Interpolator::Geometry(const gpu::State& s, gpu::Assembled& a) {
     Draw& d = now_->draws.emplace_back();
     CopyLayout(a, d.geometry);
     d.converted = !a.vertices.empty();
+    a.unit_texcoords = &d.unit_texcoords;
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         if (a.buffers[i].src) d.geometry.buffers[i].src = now_->memory.Keep(a.buffers[i].src, a.buffers[i].bytes);
     }
@@ -589,7 +592,7 @@ bool Interpolator::Pair(Frame& now, const Frame& last) {
 
 void Interpolator::BeginReplay(float t, uint32_t eye) {
     eye_ = eye;
-    t_ = std::clamp(t, 0.0f, 1.0f);
+    t_ = std::clamp(t, -kBeyond, 1 + kBeyond);
     replaying_ = true;
     draw_ = -1;
     drawn_.clear();

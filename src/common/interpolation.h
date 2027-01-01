@@ -84,6 +84,7 @@ private:
     };
     struct Draw {
         gpu::Assembled geometry;  // no vectors; the pointers are into Frame::memory
+        int8_t unit_texcoords = -1;  // Assembled's
         bool converted = false;
         bool program = false;
         bool still = false;

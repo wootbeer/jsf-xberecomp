@@ -167,7 +167,8 @@ public:
 
     // at each of the title's presents, before anything of its frame is shown: pictures a second, 0 shows the title's own
     virtual float ReplayRate() { return 0; }
-    // around draw n of a frame that is kept. The vertices are the title's to change afterwards: Geometry has to copy them
+    // around draw n of a frame that is kept. The vertices are the title's to change afterwards: Geometry has to copy them,
+    // and gives them back for each picture
     virtual void KeepDraw(uint32_t /*n*/, const State&) {}
     virtual void DrawKept() {}
     // a frame has been kept, front its picture; false shows it as it is

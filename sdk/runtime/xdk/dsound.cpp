@@ -455,6 +455,9 @@ bool g_remix_surround = false;
 bool HasSides() { return !g_remixing && !dsound::g_capture && audio::HasSides(); }
 
 float g_head_size = 1;
+uint32_t g_tap = 0;            // TapCreator's
+std::vector<float> g_tapped;   // Tapped, the output thread's
+float* g_tapped_now = nullptr;  // this frame's
 std::unordered_map<const uint8_t*, dsound::EarFilter> g_ears;  // made for that head
 
 dsound::EarFilter EarOf(const uint8_t* row) {
@@ -1180,6 +1183,7 @@ void MixVoice(Voice& v, float* bins) {
     }
     Gains target = Levels(v, at);
     std::vector<Lane> lanes = AudibleLanes(v.gain, target);
+    float* tapped = g_tap && v.creator == g_tap ? g_tapped_now : nullptr;
     for (uint32_t i = 0; i < kFrame; i++) {
         dsound::Resampler between(float(v.pos - std::floor(v.pos)));
         float* frame = bins + size_t(i) * kBins;
@@ -1204,6 +1208,7 @@ void MixVoice(Voice& v, float* bins) {
         }
         for (Lane& lane : lanes) {
             frame[lane.bin] += row[lane.row] * lane.gain;
+            if (tapped && lane.bin <= kFrontRight) tapped[size_t(i) * 2 + lane.bin] += row[lane.row] * lane.gain;
             lane.gain += lane.step;
         }
         if (v.gain.side != 0 || target.side != 0) {
@@ -1689,6 +1694,7 @@ void Render(float* out, uint32_t frames) {
     static std::vector<float> bins;  // the output thread alone renders
     bins.assign(size_t(frames) * kBins, 0.0f);
     g_sides.assign(size_t(frames) * 2, 0.0f);
+    g_tapped.assign(size_t(frames) * 2, 0.0f);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (dsound::g_capture) CaptureSources();
     static bool surround = IsSurround(), sides = HasSides();
@@ -1700,6 +1706,7 @@ void Render(float* out, uint32_t frames) {
     }
     for (uint32_t i = 0; i < frames; i += kFrame) {
         g_sides_now = &g_sides[size_t(i) * 2];
+        g_tapped_now = &g_tapped[size_t(i) * 2];
         Mix(&bins[size_t(i) * kBins]);
     }
     // the sides go out where the front crosstalk pair, now done with, was
@@ -3433,3 +3440,10 @@ void dsound::StopStream(uint32_t stream) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     CallVoice("StopStream", str_StopStream, &stream, 1);
 }
+
+void dsound::TapCreator(uint32_t creator) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_tap = creator;
+}
+
+const float* dsound::Tapped() { return g_tapped.data(); }

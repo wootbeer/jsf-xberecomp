@@ -107,6 +107,6 @@ private:
     gpu::Picture* half_[2] = {};
     Past past_[2][kParts];          // of the title's frames and of those between them
     std::vector<View> last_[kParts];  // of the title's frame before
-    uint32_t step_ = 0;
+    uint32_t step_[2] = {};  // of the game's own frames, and of the pictures between: each goes round all the moves
     bool told_ = false, failed_ = false;  // failed: not tried again until a restart
 };

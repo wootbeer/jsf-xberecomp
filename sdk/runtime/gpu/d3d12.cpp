@@ -24,6 +24,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include <imgui.h>
 #include <backends/imgui_impl_dx12.h>
@@ -51,6 +52,7 @@ namespace gpu {
 namespace {
 
 constexpr int kFrames = 3;
+constexpr int kBuffers = 5;  // of the swap chain. In a window the desktop holds one or two: with three the GPU waits for them
 constexpr uint64_t kStaleFrames = 8;  // frames a target may go unused and still be read back
 constexpr uint64_t kUploadSize = 64ull << 20;
 // a draw starting with less than this left in the frame's ring waits for the GPU and starts the ring over
@@ -58,7 +60,7 @@ constexpr uint64_t kUploadReserve = 8ull << 20;
 constexpr uint32_t kSrvCount = 3 * 32768;
 constexpr uint32_t kSamplerCount = 2048;
 constexpr uint32_t kRtvCount = 1024;
-constexpr uint32_t kOutRtv = kRtvCount + 3;  // past the back buffers: HDR OUTPUT's frame and panel targets
+constexpr uint32_t kOutRtv = kRtvCount + kBuffers;  // past the back buffers: HDR OUTPUT's frame and panel targets
 constexpr uint32_t kDsvCount = 256;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
@@ -211,7 +213,8 @@ struct Tex {
     uint32_t levels = 1;
     uint64_t sig = 0;
     uint64_t whole = 0;  // hash of every byte uploaded, the capture's stale check
-    uint64_t frame = 0;
+    uint64_t frame = 0;    // the last present it was drawn for
+    uint64_t checked = 0;  // g_title_frames when its bytes were last looked at
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     uint8_t flags = 0;  // RenderHooks::Decoded's
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
@@ -261,6 +264,7 @@ public:
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
               float src_kx, float src_ky) override;
     void Present(const Surface& front) override;
+    double GpuTime() override { return std::exchange(gpu_ms_, 0); }
     void Command(const State& s, uint32_t id, const float* p, uint32_t n) override;
     void WaitGpuFrame(uint64_t n) override;
     void Sync(uint32_t data, uint32_t size) override;
@@ -328,6 +332,8 @@ private:
     void Release(ComPtr<ID3D12Resource> r) { CurrentFrame().garbage.push_back(std::move(r)); }
     void Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want);
     void Begin();
+    void BeginTime();
+    void EndTime();
     void Submit(bool wait);
     void WaitFence(uint64_t value);
     void SetFullViewport(uint32_t w, uint32_t h);
@@ -532,7 +538,13 @@ private:
     ComPtr<ID3D12Device> dev_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<IDXGISwapChain3> swap_;
-    ComPtr<ID3D12Resource> bb_[kFrames];
+    static constexpr uint32_t kTimed = 16;  // more command lists than are ever under way
+    ComPtr<ID3D12QueryHeap> times_;
+    ComPtr<ID3D12Resource> time_values_;
+    uint64_t time_rate_ = 0, time_fence_[kTimed] = {}, timed_ = 0, time_read_ = 0;
+    bool times_failed_ = false, timing_ = false;
+    double gpu_ms_ = 0;
+    ComPtr<ID3D12Resource> bb_[kBuffers];
     ComPtr<ID3D12Fence> fence_;
     HANDLE event_ = nullptr;
     bool ready_ = false;  // Init got as far as ImGui's renderer
@@ -751,7 +763,7 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd) {
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = kFrames;
+    sd.BufferCount = kBuffers;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.Flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     ComPtr<IDXGISwapChain1> sc1;
@@ -775,7 +787,7 @@ uint32_t D3D12Backend::CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE t, uint32_t n, bool
 }
 
 void D3D12Backend::CreateBackBufferViews() {
-    for (int i = 0; i < kFrames; i++) {
+    for (int i = 0; i < kBuffers; i++) {
         swap_->GetBuffer(i, IID_PPV_ARGS(&bb_[i]));
         dev_->CreateRenderTargetView(bb_[i].Get(), nullptr, Cpu(rtv_heap_.Get(), kRtvCount + i, rtv_inc_));
     }
@@ -784,7 +796,7 @@ void D3D12Backend::CreateBackBufferViews() {
 void D3D12Backend::CreateHeaps() {
     srv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSrvCount, true, srv_heap_);
     smp_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplerCount, true, smp_heap_);
-    static_assert(kOutRtv >= kRtvCount + kFrames);
+    static_assert(kOutRtv >= kRtvCount + kBuffers);
     rtv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kOutRtv + 2, false, rtv_heap_);
     dsv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
@@ -870,11 +882,50 @@ void D3D12Backend::Begin() {
     cl_->SetGraphicsRootSignature(root_.Get());
     bound_rt_ = bound_ds_ = nullptr;
     binds_ = {};
+    BeginTime();
+}
+
+// the GPU's times at both ends of each command list, for GpuTime
+void D3D12Backend::BeginTime() {
+    if (timing_) return;
+    if (!times_ && !times_failed_) {
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kTimed * 2, 0};
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC rd = BufferDesc(kTimed * 2 * sizeof(uint64_t));
+        times_failed_ = FAILED(queue_->GetTimestampFrequency(&time_rate_)) || !time_rate_ ||
+                        FAILED(dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&times_))) ||
+                        FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                             nullptr, IID_PPV_ARGS(&time_values_)));
+        if (times_failed_) times_.Reset();
+    }
+    if (!times_) return;
+    cl_->EndQuery(times_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, uint32_t(timed_ % kTimed) * 2);
+    timing_ = true;
+}
+
+void D3D12Backend::EndTime() {
+    if (!timing_) return;
+    timing_ = false;
+    uint32_t i = uint32_t(timed_ % kTimed);
+    cl_->EndQuery(times_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2 + 1);
+    cl_->ResolveQueryData(times_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i * 2, 2, time_values_.Get(), i * 16);
+    time_fence_[i] = fence_value_ + 1;
+    timed_++;
+    for (; time_read_ < timed_ && fence_->GetCompletedValue() >= time_fence_[time_read_ % kTimed]; time_read_++) {
+        D3D12_RANGE range{size_t(time_read_ % kTimed) * 16, size_t(time_read_ % kTimed) * 16 + 16}, none{};
+        uint8_t* p = nullptr;
+        if (FAILED(time_values_->Map(0, &range, reinterpret_cast<void**>(&p)))) continue;
+        uint64_t v[2];
+        std::memcpy(v, p + range.Begin, sizeof(v));
+        time_values_->Unmap(0, &none);
+        if (v[1] > v[0]) gpu_ms_ += double(v[1] - v[0]) * 1000 / double(time_rate_);
+    }
 }
 
 void D3D12Backend::Submit(bool wait) {
     last_vsc_gpu_ = 0;
     last_dc_gpu_ = 0;
+    EndTime();
     cl_->Close();
     ID3D12CommandList* lists[] = {cl_.Get()};
     queue_->ExecuteCommandLists(1, lists);
@@ -2080,9 +2131,10 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return nullptr;
-    // cheap change check once per frame: lock epochs plus a sample of the bytes
-    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
-        tx.frame = presents_ + 1;
+    tx.frame = presents_ + 1;
+    // cheap change check once per frame of the title's: lock epochs plus a sample of the bytes
+    if ((tx.checked != g_title_frames && !g_replaying) || !same || tx.palette != palette.hash) {
+        tx.checked = g_title_frames;
         tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         auto perf_t = PerfClock::now();
@@ -2482,7 +2534,7 @@ bool D3D12Backend::AssembleDraw(const State& s, uint32_t prim, uint32_t start, u
     bool assembled;
     {
         PerfScope perf_assemble{g_perf.assemble};
-        assembled = Assemble(s, prim, start, count, indices, a);
+        assembled = g_replaying || Assemble(s, prim, start, count, indices, a);
     }
     g_perf.verts += a.vertex_count;
     g_perf.raw += a.vertices.empty();
@@ -2901,7 +2953,7 @@ void D3D12Backend::ResizeSwap() {
 // false when the swap chain can't present in that colour space
 bool D3D12Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
     UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-    if (FAILED(swap_->ResizeBuffers(kFrames, w, h, fmt, flags))) return false;
+    if (FAILED(swap_->ResizeBuffers(kBuffers, w, h, fmt, flags))) return false;
     UINT support = 0;
     swap_->CheckColorSpaceSupport(space, &support);
     if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return false;

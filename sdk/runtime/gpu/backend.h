@@ -63,6 +63,8 @@ public:
     virtual void WaitGpuFrame(uint64_t /*n*/) {}
     // the GPU was removed, hung or reset: nothing drawn shows again; any thread
     virtual bool Lost() { return false; }
+    // how long the GPU has worked since the last call, in ms; 0 where that is not told
+    virtual double GpuTime() { return 0; }
 
 private:
     uint32_t fence_ = 0;
@@ -83,6 +85,11 @@ std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
 // as above; a present that finds the setting naming another renderer swaps inner for it, and one that fails to
 // start or loses the GPU gives way to the first of the others that starts. renderer: inner's
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer renderer);
+
+// The render thread's: how many frames of the title's it has drawn, and whether what it draws now is a picture between
+// them. That is of memory already looked at, which may be the title's next frame's by now
+inline uint64_t g_title_frames = 1;
+inline bool g_replaying = false;
 
 // perf diagnostic: the title's thread recording for the render thread, and waiting on it
 inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_waits{0};

@@ -192,7 +192,8 @@ struct Tex {
     uint32_t h = 0;
     uint64_t sig = 0;
     uint64_t whole = 0;  // hash of every byte uploaded, the capture's stale check
-    uint64_t frame = 0;
+    uint64_t frame = 0;    // the last present it was drawn for
+    uint64_t checked = 0;  // g_title_frames when its bytes were last looked at
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
@@ -1491,9 +1492,10 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
     uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return nullptr;
-    // cheap change check once per frame: lock epochs plus a sample of the bytes
-    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
-        tx.frame = presents_ + 1;
+    tx.frame = presents_ + 1;
+    // cheap change check once per frame of the title's: lock epochs plus a sample of the bytes
+    if ((tx.checked != g_title_frames && !g_replaying) || !same || tx.palette != palette.hash) {
+        tx.checked = g_title_frames;
         tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         auto perf_t = PerfClock::now();
@@ -2048,7 +2050,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     Assembled& a = asm_;
     {
         PerfScope perf_assemble{g_perf.assemble};
-        if (!Assemble(s, prim, start, count, indices, a)) return skip(kNoVertices);
+        if (!g_replaying && !Assemble(s, prim, start, count, indices, a)) return skip(kNoVertices);
     }
     g_perf.verts += a.vertex_count;
     g_perf.raw += a.vertices.empty();

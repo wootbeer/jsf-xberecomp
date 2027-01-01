@@ -1,6 +1,7 @@
 #include "gpu/backend_common.h"
 
 #include <d3d12.h>
+#include <smmintrin.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -726,7 +727,7 @@ void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, 
 // pixel centres sample such a quad from its first texel to half a texel short of its far edge; upscaled, the far
 // edge's last half texel is drawn too, and wrapped it blends in the opposite edge (thin dark lines on HUD sprites).
 // Clamped, it takes the edge texel instead, which a wrapped texture used once over 0..1 has there anyway.
-bool UnitTexcoords(const Assembled& a) {
+static bool FindUnitTexcoords(const Assembled& a) {
     constexpr float kLo = -1e-4f;
     constexpr float kHi = 1.0001f;
     constexpr uint32_t kSmallDrawVertices = 4096;  // most vertices a small draw has
@@ -738,14 +739,27 @@ bool UnitTexcoords(const Assembled& a) {
         if (!(a.regs >> r & 1) || e.format != DXGI_FORMAT_R32G32_FLOAT) continue;
         const VertexBuffer& vb = a.buffers[e.buffer];
         if (!vb.src || !vb.stride || uint64_t(a.vertex_count) * vb.stride > vb.bytes) return false;
-        for (uint32_t v = 0; v < a.vertex_count; v++) {
-            float uv[2];
-            std::memcpy(uv, vb.src + size_t(v) * vb.stride + e.offset, sizeof(uv));
-            if (!(uv[0] >= kLo && uv[0] <= kHi && uv[1] >= kLo && uv[1] <= kHi)) return false;
+        // characters are looked through whole on every pass: 16 vertices at a time
+        const __m128 lo = _mm_set1_ps(kLo), hi = _mm_set1_ps(kHi);
+        const uint8_t* at = vb.src + e.offset;
+        for (uint32_t v = 0; v < a.vertex_count;) {
+            __m128 in = _mm_cmpeq_ps(lo, lo);
+            for (uint32_t end = std::min(v + 16, a.vertex_count); v < end; v++, at += vb.stride) {
+                __m128 uv = _mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(at)));
+                uv = _mm_movelh_ps(uv, uv);
+                in = _mm_and_ps(in, _mm_and_ps(_mm_cmpge_ps(uv, lo), _mm_cmple_ps(uv, hi)));
+            }
+            if (_mm_movemask_ps(in) != 15) return false;
         }
         any = true;
     }
     return any;
+}
+
+bool UnitTexcoords(const Assembled& a) {
+    if (!a.unit_texcoords) return FindUnitTexcoords(a);
+    if (*a.unit_texcoords < 0) *a.unit_texcoords = FindUnitTexcoords(a);
+    return *a.unit_texcoords;
 }
 
 // DrawConstants::quad of a quad whose positions are floats in the title's buffers

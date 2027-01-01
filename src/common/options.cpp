@@ -24,6 +24,8 @@ using namespace app;
 constexpr const char* kSmoothing[] = {"OFF", "FXAA", "SMAA LOW", "SMAA MEDIUM", "SMAA HIGH", "SMAA ULTRA"};
 constexpr uint32_t kSmoothingValues[] = {0, Options::kFxaa, 1, 2, 3, 4};
 constexpr const char* kLevels[] = {"OFF", "LOW", "HIGH"};
+constexpr const char* kSubBass[] = {"OFF", "EFFECTS", "EFFECTS + MUSIC", "MUSIC ONLY"};
+constexpr const char* kHeads[] = {"SMALLEST", "SMALL", "DEFAULT", "LARGE", "LARGEST"};
 constexpr const char* kNight[] = {"OFF", "LIGHT", "STRONG"};
 constexpr const char* kColours[] = {"ORIGINAL", "CRT"};
 constexpr const char* kAspects[] = {"AUTOMATIC", "4:3 (ORIGINAL)", "16:10", "16:9", "21:9", "32:9", "FIT TO WINDOW"};
@@ -252,7 +254,9 @@ void DrawAudio() {
     Percent("EFFECTS VOLUME", g_options.effects_volume, 0, 100, 5);
     Percent("VOICE VOLUME", g_options.voice_volume, 0, 100, 5);
     Percent("MOVIE VOLUME", g_options.movie_volume, 0, 100, 5);
+    Choice("3D SOUND HEAD SIZE", kHeads, g_options.head_size);
     Choice("NIGHT MODE", kNight, g_options.night_mode);
+    Choice("SUB BOOST (STEREO)", kSubBass, g_options.sub_bass);
 }
 
 void RestoreAudio() {
@@ -264,7 +268,9 @@ void RestoreAudio() {
     g_options.effects_volume = d.effects_volume;
     g_options.voice_volume = d.voice_volume;
     g_options.movie_volume = d.movie_volume;
+    g_options.head_size = d.head_size;
     g_options.night_mode = d.night_mode;
+    g_options.sub_bass = d.sub_bass;
     Save();
 }
 

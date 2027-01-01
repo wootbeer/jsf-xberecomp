@@ -1,3 +1,5 @@
+#include <array>
+
 #include "app/app.h"
 #include "app/panel.h"
 #include "common/controls.h"
@@ -5,6 +7,7 @@
 #include "common/options.h"
 #include "common/saves.h"
 #include "common/screenshot.h"
+#include "common/shader_list.inc"
 #include "common/sound.h"
 #include "common/widescreen.h"
 
@@ -63,6 +66,8 @@ const app::GameInfo app::kGame = {
                 {"voice_volume", nullptr, &g_options.voice_volume},
                 {"effects_volume", nullptr, &g_options.effects_volume},
                 {"movie_volume", nullptr, &g_options.movie_volume},
+                {"sub_bass", nullptr, &g_options.sub_bass},
+                {"head_size", nullptr, &g_options.head_size},
                 {"night_mode", nullptr, &g_options.night_mode},
                 {"vibration", nullptr, &g_options.vibration},
                 {"keyboard_player", nullptr, &g_options.keyboard_player},
@@ -76,6 +81,9 @@ const app::GameInfo app::kGame = {
                 {"full_weapons", &g_options.full_weapons, nullptr},
                 {"all_missions", &g_options.all_missions, nullptr},
                 {"save_backups", &g_options.save_backups, nullptr}},
+    .shader_list = kShaderLines,
+    // the first of its vertex programs; its pixel shaders follow the last
+    .shaders_at = [] { return uint32_t(0x002E7430); },
     .load = controls::Load,                 // reads more from the settings file's toml::table
     .save = controls::Save,                 // writes more into it
     .init = Init,                         // after the settings load, before the window and boot

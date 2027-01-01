@@ -17,7 +17,8 @@ the original; the rest is there to turn on:
   size, hidden HUD, frame interpolation above 60 Hz, stereoscopic 3D, SMAA
   and FXAA, temporal smoothing, sharpening, bloom, ambient occlusion, motion
   blur, draw distance, brightness to saturation, a CRT's colors
-- AUDIO: a volume for each kind of sound, night mode, surround and spatial
+- AUDIO: a volume for each kind of sound, night mode, sub boost for
+  stereo, 3D sound head size, surround and spatial
   sound
 - CONTROLS: keyboard, mouse and controller bindings, stick dead zone
 - GAMEPLAY: rumble, skip the logos, cheats, save backups, Add to Steam, an FPS

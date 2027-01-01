@@ -33,4 +33,9 @@ void SetMixHook(MixHook hook, bool effects = false);
 using LevelHook = float (*)(uint32_t creator);
 void SetLevelHook(LevelHook hook);
 
+// What the voices made at one place in the title add to the front speakers, as loud as they are in the mix, for a mix
+// hook: creator as LevelHook has it
+void TapCreator(uint32_t creator);
+const float* Tapped();  // within the mix hook: left and right, interleaved, of its frames
+
 }  // namespace dsound

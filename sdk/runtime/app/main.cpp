@@ -10,6 +10,7 @@
 #include <timeapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -254,6 +255,11 @@ uint32_t RefreshRate() {
     return rate;
 }
 
+static std::atomic<bool> g_behind{false};
+static std::atomic<int64_t> g_period{0};
+std::chrono::nanoseconds TitlePeriod() { return std::chrono::nanoseconds(g_period); }
+bool TitleBehind() { return g_behind; }
+
 void Pace(uint32_t title_rate) {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
@@ -262,11 +268,15 @@ void Pace(uint32_t title_rate) {
     if (kGame.title_frame_rate && title_rate) cap = title_rate;
     auto now = clock::now();
     if (!cap) {
+        g_behind = false;
+        g_period = 0;
         next = now;
         return;
     }
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
+    g_period = period.count();
     next += period;
+    g_behind = now > next + period / 4;
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);
     while (clock::now() < next) std::this_thread::yield();

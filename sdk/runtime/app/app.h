@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -45,7 +46,7 @@ struct Settings {
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     bool async_shaders = true;         // draws wait for new shaders off the render thread
-    bool hold_frames = true;           // a frame missing such draws is not shown, for a moment at most
+    bool hold_frames = false;          // a frame missing such draws is not shown, for a moment at most
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
     uint32_t audio_output = 0;         // audio::kOutputAuto and the others
     Port players[kPorts] = {{true, 0}, {false, 1}, {false, 2}, {false, 3}};  // guest ports 0 to 3
@@ -118,6 +119,8 @@ std::recursive_mutex& UiLock();
 
 // sleeps out the rest of the frame for the fps cap; the rate the title asks Direct3D for, 0 when not known
 void Pace(uint32_t title_rate = 0);
+std::chrono::nanoseconds TitlePeriod();  // what it slept for last, 0 when nothing paces it; any thread
+bool TitleBehind();  // it had no time to spare at its last Pace, and was a good part of a frame late; any thread
 void WaitForFocus();  // the title's thread, before a present: pause_on_focus_loss
 
 }  // namespace app

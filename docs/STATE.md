@@ -48,7 +48,14 @@
      buttons, bare arrows, SettingRow. Ours alone: without a game's font,
      ImGui's is shown at whole multiples, or it blurs.
   12. `runtime/xdk/dsound.cpp`: a stream's creator is given to the level hook
-     too, not a buffer's alone.
+     too, not a buffer's alone. TapCreator / Tapped: what one creator's sounds
+     add to the front speakers, for the mix hook.
+  13. Concept of Love's newer pacing (its `toolkit/sdk` at 5b7d053):
+     `gpu/display_clock.*` measures the display's real times, the render
+     thread places the pictures between on them, at an even share of the rate
+     when the GPU can't do them all, and gives way to the game's frames;
+     replays assemble no vertices again. WHILE A SHADER IS BUILT is SHOW at
+     first.
 
 ## Loading and menu speed (not yet run on Windows)
 
@@ -98,13 +105,15 @@
 - Checked on Linux with simulated scenes and a dummy renderer: placing,
   pacing at 120 to 240, and that the game keeps 60 when replays are too slow
   (they get only the render thread's free time). F3 captures turn it off.
+- With change 13 a picture may be up to a quarter of a frame before or after
+  the two it is made of (`kBeyond`). Zooms were blended already, as the
+  projection is in the matrices.
 
 ## From Concept of Love (written and checked on Linux, not yet run on Windows)
 
 All off, or as the original, at first; F10. `src/common/options.h` has them.
 The pages' order and names (`options.cpp`) are Concept of Love's: keep them
-alike. Not taken over: its newer pacing of the pictures between
-(`gpu/display_clock`, `SetStride`) and blended zoom.
+alike.
 
 - Picture (`picture.cpp` calls the rest): FXAA and SMAA, sharpening, colours,
   bloom (`look.cpp`); occlusion, motion blur, temporal smoothing
@@ -124,11 +133,17 @@ alike. Not taken over: its newer pacing of the pictures between
   RechargeWeapons. UNLOCK ALL MISSIONS answers the mission list's scripts alone, never the save; with it
   "next mission" is the last one.
 - SKIP LOGOS: state 2 to 3 of 0x6FC42, as a press on the controller.
+- SUB BOOST (`sound.cpp`), for stereo only: the bass of the effects, of all,
+  or of the music, which is what the stream made at 0x187546 adds to the front
+  pair. 3D SOUND HEAD SIZE scales the HRTF's delays and colour.
+- Shaders built at the first start: `src/common/shader_list.inc` is **empty
+  until recorded**: play on VULKAN, MSAA off, with `XBE_SHADER_LIST=file` set,
+  then `tools/shader_list.py file`. Lines are settings and offsets alone.
 - Volumes by what made the sound (`sound.cpp`): streams at 0x187280's four
   calls, Bink's buffer, the rest effects.
 - Controls, screenshots (F2), save backups, Add to Steam, `tools/package.py`.
 - Not brought over: what the owner left out: sun shafts, photo
-  mode, music, mods, netplay and the like.
+  mode, music, mods, netplay, rim light, soft shadows and the like.
 
 ## What works (checked on Linux, in a cloud session)
 
@@ -147,6 +162,7 @@ Playable since run 14: menus, attract demo, missions, sound (`docs/archive/bring
 2. Send our `sdk/` changes upstream; drop the bring-up log lines (change 2).
 3. Owner: loading and menu speed, the pause menu, frame interpolation, then
    the options from Concept of Love, one at a time.
-4. Other systems: decide whether the port is worth it against jsfrecomp.
-5. Effects 2 to 5 of the DSP image are not reproduced (log); listen for it.
+4. Owner: a shader recording, above.
+5. Other systems: decide whether the port is worth it against jsfrecomp.
+6. Effects 2 to 5 of the DSP image are not reproduced (log); listen for it.
    Symbols still 0 are networking, or not called by the game.

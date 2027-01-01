@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include <dxgiformat.h>
+#include <smmintrin.h>
 
 #include "core/log.h"
 #include "gpu/shaders.h"
@@ -182,6 +183,7 @@ void ResetAssembled(Assembled& out) {
     out.draw_count = 0;
     out.index_count = 0;
     out.base_vertex = 0;
+    out.unit_texcoords = nullptr;
 }
 
 // the draw as Assemble got it, plus the vertex range it reads
@@ -219,7 +221,18 @@ const VertexShader* PickLayout(const State& s, VertexShader& fvf_layout) {
 IndexBounds IndexRange(const uint8_t* ip, uint32_t count) {
     uint16_t lo16 = 0xFFFF;
     uint16_t hi16 = 0;
-    for (uint32_t i = 0; i < count; i++) {
+    uint32_t i = 0;
+    if (count >= 8) {
+        __m128i lo = _mm_set1_epi16(-1), hi = _mm_setzero_si128();
+        for (; i + 8 <= count; i += 8) {
+            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ip + size_t(i) * 2));
+            lo = _mm_min_epu16(lo, v);
+            hi = _mm_max_epu16(hi, v);
+        }
+        lo16 = uint16_t(_mm_extract_epi16(_mm_minpos_epu16(lo), 0));
+        hi16 = uint16_t(~_mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(hi, _mm_set1_epi16(-1))), 0));
+    }
+    for (; i < count; i++) {
         uint16_t v;
         std::memcpy(&v, ip + i * 2, 2);
         lo16 = std::min(lo16, v);
