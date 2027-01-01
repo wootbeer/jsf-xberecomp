@@ -11,13 +11,13 @@ own copy**. Nothing of the game is in here.
    More info, Run anyway.
 4. The first start builds the game's code from your copy. It happens once.
 
-**F10** opens the settings: picture, controls, sound, saves and cheats.
+**F10** opens the settings, in pages: VISUAL, AUDIO, GAMEPLAY and CONTROLS.
 **F2** saves a screenshot to `screenshots`.
 
 Saves are in `hdd`, copies of the last ten in `save_backups` (F10, GAMEPLAY,
 to go back to one).
 
-If something goes wrong, send the log: F10, GAMEPLAY, SHOW THE LOG TO SEND.
+If something goes wrong, send the log: F10, GAMEPLAY, SHOW LOG.
 A file from `CrashDumps` holds the game's memory, so give that only to
 somebody you trust.
 

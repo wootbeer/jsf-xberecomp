@@ -1,7 +1,7 @@
 #pragma once
 #include "gpu/render_hooks.h"
 
-// Stereoscopic 3D (F10, DISPLAY): the scene is drawn once for each eye (RenderHooks::Eyes), and the two pictures are
+// Stereoscopic 3D (F10, VISUAL): the scene is drawn once for each eye (RenderHooks::Eyes), and the two pictures are
 // put together here the way the player's display or glasses want them.
 class Stereo {
 public:

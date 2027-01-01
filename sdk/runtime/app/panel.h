@@ -35,8 +35,8 @@ struct Colors {
     ImVec4 selected{0.12f, 0.25f, 0.18f, 1.0f};
     ImVec4 tab{0.04f, 0.09f, 0.07f, 1.0f};
     ImVec4 tab_hovered{0.12f, 0.25f, 0.18f, 1.0f};
-    ImVec4 button{0.06f, 0.14f, 0.10f, 1.0f};
-    ImVec4 button_hovered{0.17f, 0.35f, 0.26f, 1.0f};
+    ImVec4 button{0.09f, 0.23f, 0.16f, 1.0f};
+    ImVec4 button_hovered{0.14f, 0.36f, 0.25f, 1.0f};
     ImVec4 selected_text{};  // on the selected colour, left out it's text and the open tab's is heading
 };
 void SetColors(const Colors& colors);
@@ -59,8 +59,9 @@ struct Rows {
 void AddRows(const Rows& rows);
 
 // A game's own settings page in place of the rows here. The changes it holds wait for Apply, closing the panel drops
-// them
+// them; without held, apply and drop those of the SettingRows do
 struct SettingsPage {
+    const char* title;
     void (*draw)();
     void (*restore)();  // the Defaults button
     bool (*held)();
@@ -68,6 +69,9 @@ struct SettingsPage {
     void (*drop)();
 };
 void SetSettingsPage(const SettingsPage& page);
+// One of the rows here, on any page of a game's own: label is the name it has here, shown the one it gets
+void SettingRow(const char* label, const char* shown = nullptr);
+void RestoreVideo();  // display, graphics and textures to their defaults
 
 // the player's language for all the panel's text, rows, tabs and hints included; English without one
 void SetTranslation(std::string (*translate)(std::string_view english));
@@ -88,7 +92,11 @@ const ImVec4& TextOn(bool selected);  // the text colour, on the selected colour
 bool ItemFocused();  // ImGui::IsItemFocused, false while the mouse is used
 void Section(const char* title);
 int OptionRow(const char* label, const char* value);  // -1 or 1 when stepped, else 0
-bool ButtonRow(const char* label);                    // true when picked
+// true when picked. shown: what it says for now; it stays the same row, so a controller stays on it. One that can't be
+// picked now is only its text, dimmed
+bool ButtonRow(const char* label, const char* shown = nullptr, bool can = true);
+void Note(const char* text);  // a line of text, a little below a button it follows
+void Gap();                   // half a line of room
 void SetHint(const char* text);                       // beside the buttons, for this frame
 
 // for a row drawn by hand: the label on the left, the value and its arrows on the right

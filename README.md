@@ -13,17 +13,15 @@ with our xboxrecomp-based port. Windows only for now, as the toolkit is; see
 F10 (or Back and Start together) opens the settings. The game starts close to
 the original; the rest is there to turn on:
 
-- Display: 4:3 to 32:9 or the window's own shape, field of view, HUD size,
-  hidden HUD, frame interpolation above 60 Hz, a frame rate display with a
-  graph, stereoscopic 3D, ready-made pictures
-- Picture: SMAA and FXAA, temporal smoothing, sharpening, bloom, ambient
-  occlusion, motion blur, brightness to saturation, a TV's colours, draw
-  distance
-- Sound: a volume for each kind of sound, night mode, surround and spatial
+- VISUAL: presets, 4:3 to 32:9 or the window's own shape, field of view, HUD
+  size, hidden HUD, frame interpolation above 60 Hz, stereoscopic 3D, SMAA
+  and FXAA, temporal smoothing, sharpening, bloom, ambient occlusion, motion
+  blur, draw distance, brightness to saturation, a CRT's colors
+- AUDIO: a volume for each kind of sound, night mode, surround and spatial
   sound
-- Controls: keyboard, mouse and controller bindings, stick dead zone,
-  vibration
-- Gameplay: skip the logos, cheats, save backups, Add to Steam
+- CONTROLS: keyboard, mouse and controller bindings, stick dead zone
+- GAMEPLAY: rumble, skip the logos, cheats, save backups, Add to Steam, an FPS
+  counter with a graph
 
 F2 saves a screenshot.
 

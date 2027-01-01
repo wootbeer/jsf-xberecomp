@@ -5,7 +5,7 @@
 
 #include "gpu/render_hooks.h"
 
-// How the picture looks: the scene's glow, edges smoothed the cheap way, and the colours (F10, PICTURE).
+// How the picture looks: the scene's glow, edges smoothed the cheap way, and the colours (F10, VISUAL).
 class Look {
 public:
     // the renderer dropped every picture

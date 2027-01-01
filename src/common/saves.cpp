@@ -240,11 +240,11 @@ void saves::DrawRows() {
     static Clock::time_point asked;
     std::lock_guard lock(g_lock);
     if (!g_own) return ImGui::TextUnformatted("NOT IN A SECOND COPY OF THE GAME");
-    if (app::panel::OptionRow("COPY THE SAVES AT EACH START", g_options.save_backups ? "ON" : "OFF")) {
+    if (app::panel::OptionRow("BACKUP AT STARTUP", g_options.save_backups ? "ON" : "OFF")) {
         g_options.save_backups = !g_options.save_backups;
         app::Save();
     }
-    if (app::panel::ButtonRow("COPY THE SAVES NOW")) {
+    if (app::panel::ButtonRow("BACKUP NOW")) {
         g_note = BackUp();
         g_copies = Copies();
         g_picked = 0;
@@ -257,7 +257,8 @@ void saves::DrawRows() {
             asked = {};
         }
         bool sure = asked != Clock::time_point() && Clock::now() - asked < kSure;
-        if (app::panel::ButtonRow(sure ? "PRESS AGAIN: WHAT IS NOT SAVED IS LOST" : "GO BACK TO THESE (STARTS AGAIN)")) {
+        if (app::panel::ButtonRow("ROLLBACK (STARTS AGAIN)",
+                                  sure ? "PRESS AGAIN: WHAT IS NOT SAVED IS LOST" : nullptr)) {
             if (sure) {
                 g_going_back = g_copies[g_picked];
                 g_ready = true;
@@ -266,8 +267,8 @@ void saves::DrawRows() {
             }
         }
     }
-    if (app::panel::ButtonRow("OPEN THE FOLDER OF COPIES")) shell::OpenFolder(Folder());
-    if (!g_note.empty()) ImGui::TextUnformatted(g_note.c_str());
+    if (app::panel::ButtonRow("OPEN BACKUP FOLDER")) shell::OpenFolder(Folder());
+    if (!g_note.empty()) app::panel::Note(g_note.c_str());
 }
 
 void saves::Step() {

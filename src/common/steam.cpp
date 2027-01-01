@@ -329,7 +329,7 @@ void steam::DrawRows() {
         return;
     }
     bool sure = asked != Clock::time_point() && Clock::now() - asked < kSure;
-    if (app::panel::ButtonRow(sure ? "PRESS AGAIN: THIS CLOSES STEAM FIRST" : "ADD THE GAME TO STEAM")) {
+    if (app::panel::ButtonRow("ADD TO STEAM", sure ? "PRESS AGAIN: THIS CLOSES STEAM FIRST" : nullptr)) {
         bool running = Running();
         if (running && !sure) {
             asked = Clock::now();
@@ -340,6 +340,6 @@ void steam::DrawRows() {
     }
     if (state == State::kFailed) {
         std::lock_guard lock(g_lock);
-        ImGui::TextUnformatted(g_error.c_str());
+        app::panel::Note(g_error.c_str());
     }
 }

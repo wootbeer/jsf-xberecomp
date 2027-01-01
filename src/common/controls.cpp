@@ -329,9 +329,9 @@ void SteerByMouse(input::Pad& pad) {
 
 // The panel's tab
 
-constexpr const char* kPlayers[] = {"NOBODY", "PLAYER 1", "PLAYER 2", "PLAYER 3", "PLAYER 4"};
-constexpr const char* kPads[] = {"A PLAYER EACH", "ALL PLAYER 1"};
-constexpr const char* kSteers[] = {"DOES NOTHING", "STEERS"};
+constexpr const char* kPlayers[] = {"NONE", "PLAYER 1", "PLAYER 2", "PLAYER 3", "PLAYER 4"};
+constexpr const char* kPads[] = {"AUTO", "ALL PLAYER 1"};
+constexpr const char* kSteers[] = {"OFF", "STEERS"};
 constexpr const char* kPointer[] = {"HIDES WHEN STILL", "HIDDEN", "SHOWN"};
 
 std::string KeyName(int code) {
@@ -419,16 +419,11 @@ void DrawTab() {
         g_options.mouse_speed = uint32_t(panel::StepRange(int(speed), 10, 400, 10, step));
         app::Save();
     }
-    Choice("POINTER OVER THE GAME", kPointer, g_options.pointer);
-    panel::Section("CONTROLLER");
+    Choice("MOUSE POINTER", kPointer, g_options.pointer);
+    panel::Section("STICKS");
     uint32_t dead = std::min(g_options.stick_dead, 50u);
-    if (int step = panel::OptionRow("STICK DEAD ZONE", dead ? (std::to_string(dead) + "%").c_str() : "THE GAME'S OWN")) {
+    if (int step = panel::OptionRow("DEAD ZONE", dead ? (std::to_string(dead) + "%").c_str() : "DEFAULT")) {
         g_options.stick_dead = uint32_t(panel::StepRange(int(dead), 0, 50, 5, step));
-        app::Save();
-    }
-    if (uint32_t now = std::min(g_options.vibration, 100u);
-        int step = panel::OptionRow("VIBRATION", (std::to_string(now) + "%").c_str())) {
-        g_options.vibration = uint32_t(panel::StepRange(int(now), 0, 100, 10, step));
         app::Save();
     }
     panel::Section("PLAYERS");
@@ -452,7 +447,6 @@ void RestoreTab() {
     g_options.mouse_speed = d.mouse_speed;
     g_options.pointer = d.pointer;
     g_options.stick_dead = d.stick_dead;
-    g_options.vibration = d.vibration;
     {
         std::lock_guard lock(g_lock);
         g_bindings = Standard();

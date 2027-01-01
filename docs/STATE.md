@@ -44,7 +44,9 @@
   11. Concept of Love's `toolkit/sdk` merged (same upstream): shaders and
      pipelines kept between runs, spatial sound and 7.1 (AUDIO MODE), two
      eyes, passes of a game's own (RunPass), sound level and mix hooks,
-     panel tabs.
+     panel tabs. Its panel of 1 January 2027 too (`app/panel.*`): larger, text
+     buttons, bare arrows, SettingRow. Ours alone: without a game's font,
+     ImGui's is shown at whole multiples, or it blurs.
   12. `runtime/xdk/dsound.cpp`: a stream's creator is given to the level hook
      too, not a buffer's alone.
 
@@ -65,8 +67,8 @@
   test, and the end of the frame. The frame stays 640x480 and is shown
   wide: 3D gets a wider view, HUD pieces are narrowed about the middle (or
   the screen's sides), full-width 2D stretches, menus and movies are 4:3.
-- F10: ASPECT RATIO (automatic, fixed shapes, or the window's), FIELD OF
-  VIEW, HUD, HUD SIZE, HUD PANELS AT.
+- F10, VISUAL: ASPECT RATIO (automatic, fixed shapes, or the window's), FIELD
+  OF VIEW, HUD, HUD SIZE, HUD POSITION.
 - What a frame is (play, a screen over play, a menu) is known from the one
   before. A screen that opens over play is also known within its first frame,
   once its panel is drawn (the pause buttons jumped to the sides for a frame).
@@ -100,6 +102,9 @@
 ## From Concept of Love (written and checked on Linux, not yet run on Windows)
 
 All off, or as the original, at first; F10. `src/common/options.h` has them.
+The pages' order and names (`options.cpp`) are Concept of Love's: keep them
+alike. Not taken over: its newer pacing of the pictures between
+(`gpu/display_clock`, `SetStride`) and blended zoom.
 
 - Picture (`picture.cpp` calls the rest): FXAA and SMAA, sharpening, colours,
   bloom (`look.cpp`); occlusion, motion blur, temporal smoothing
@@ -115,8 +120,8 @@ All off, or as the original, at first; F10. `src/common/options.h` has them.
 - The bombing reticle (CBombingPip, 0x130CC4) is where a bomb would land,
   drawn with the HUD: over the ship when low is the game's own.
 - `src/game/cheats.cpp`: the ships are the engine's objects `_player` and
-  `_player2`; NO DAMAGE is its script line, WEAPONS its RechargeWeapons. ALL
-  MISSIONS answers the mission list's scripts alone, never the save; with it
+  `_player2`; INVINCIBILITY is its script line, SPECIAL WEAPONS its
+  RechargeWeapons. UNLOCK ALL MISSIONS answers the mission list's scripts alone, never the save; with it
   "next mission" is the last one.
 - SKIP LOGOS: state 2 to 3 of 0x6FC42, as a press on the controller.
 - Volumes by what made the sound (`sound.cpp`): streams at 0x187280's four

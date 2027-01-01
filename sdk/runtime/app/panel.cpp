@@ -60,7 +60,7 @@ constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 const char* const kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 // a draw whose shaders are new: the last whole frame stays up a moment, the frame shows without it, or all wait
-const char* const kNewShaderNames[] = {"HOLD THE PICTURE", "SHOW THE REST", "WAIT FOR IT"};
+const char* const kNewShaderNames[] = {"HOLD", "SHOW", "WAIT"};
 const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
 constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan};
 const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
@@ -71,7 +71,7 @@ const char* const kColourBlindNames[] = {"OFF", "PROTANOPIA", "DEUTERANOPIA", "T
 const char* const kDumpFormatNames[] = {"PNG", "DDS"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputMono, audio::kOutputStereo,
                                       audio::kOutputSurround, audio::kOutputSurround71, audio::kOutputSpatial};
-const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "STEREO", "SURROUND 5.1", "SURROUND 7.1", "WINDOWS SPATIAL"};
+const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "STEREO", "SURROUND 5.1", "SURROUND 7.1", "SPATIAL"};
 
 // render resolution in percent of the output
 constexpr int kRenderMin = 20;
@@ -126,9 +126,10 @@ constexpr Row kRows[] = {
     {RowId::Msaa, "MSAA"},
     {RowId::Aniso, "ANISOTROPIC FILTERING"},
     {RowId::NewShaders, "WHILE A SHADER IS BUILT"},
+    {RowId::Heading, "SOUND"},
+    {RowId::AudioOutput, "AUDIO MODE"},
     {RowId::Heading, "GENERAL"},
     {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
-    {RowId::AudioOutput, "AUDIO MODE"},
     {RowId::InputDevices, "INPUT DEVICES"},
     {RowId::Player1, "PLAYER 1"},
     {RowId::Player2, "PLAYER 2"},
@@ -702,11 +703,13 @@ int FocusedStep() {
     return int(ImGui::IsKeyPressed(ImGuiKey_RightArrow)) - int(ImGui::IsKeyPressed(ImGuiKey_LeftArrow));
 }
 
-// lit as under the mouse while the focused row's key or dpad is held
+// only the arrow, its box lit under the mouse and while the focused row's key or dpad is held
 bool Arrow(const char* id, ImGuiDir dir, bool lit) {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(lit ? ImGuiCol_ButtonHovered : ImGuiCol_Button));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, lit ? ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered) : ImVec4(0, 0, 0, 0));
     bool clicked = ImGui::ArrowButton(id, dir);
     ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
     return clicked;
 }
 
@@ -729,7 +732,7 @@ int ValueBlock(const RowBox& box, const char* value, const ImVec4& text, bool fo
     return step;
 }
 
-void DrawRow(const Row& r) {
+void DrawRow(const Row& r, const char* shown = nullptr) {
     if (r.id == RowId::Heading || r.id == RowId::InputDevices) {
         Section(r.label);
         return;
@@ -740,7 +743,7 @@ void DrawRow(const Row& r) {
     bool dimmed = greyed && !t_reading;
     // no BeginDisabled: ImGui would jump over the row, the last one included
     if (dimmed) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().DisabledAlpha);
-    int step = OptionRow(r.label, value.c_str());
+    int step = OptionRow(shown ? shown : r.label, value.c_str());
     if (dimmed) ImGui::PopStyleVar();
     if (step && !greyed) ChangeRow(r.id, step);
 }
@@ -778,7 +781,10 @@ std::atomic<bool> g_focus_first{true};      // the page's first row takes the fo
 
 int PageCount() { return int(g_tabs.size()) + 1; }
 
-const char* PageTitle(int page) { return page ? g_tabs[size_t(page - 1)].title : "SETTINGS"; }
+const char* PageTitle(int page) {
+    if (page) return g_tabs[size_t(page - 1)].title;
+    return g_settings_page.title ? g_settings_page.title : "SETTINGS";
+}
 
 const Tab* GameTab() { return g_page ? &g_tabs[size_t(g_page - 1)] : nullptr; }
 
@@ -948,16 +954,21 @@ void ShowTopHeading() {
     if (moved && rows->NavRectRel[ImGuiNavLayer_Main].Min.y < ImGui::GetFontSize() * 3) ImGui::SetScrollY(0);
 }
 
+constexpr float kPanelWide = 50.0f;  // in letters' heights, as the next
+constexpr float kPanelHigh = 32.0f;
+
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 50, em * 32), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(em * kPanelWide, em * kPanelHigh), ImGuiCond_Always);
     int colors = PushColors();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.6f, em * 1.2f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.0f, std::round(em / 16)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(std::round(em * 0.3f), std::round(em * 0.23f)));
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
     if (ImGui::Begin("##settings", nullptr, kFlags)) {
@@ -991,7 +1002,7 @@ void DrawPanel() {
         DrawConfirm();
     }
     ImGui::End();
-    ImGui::PopStyleVar(4);
+    ImGui::PopStyleVar(6);
     ImGui::PopStyleColor(colors);
 }
 
@@ -1006,6 +1017,25 @@ void AddTab(const Tab& tab) { g_tabs.push_back(tab); }
 void AddRows(const Rows& rows) { g_game_rows.push_back(rows); }
 
 void SetSettingsPage(const SettingsPage& page) { g_settings_page = page; }
+
+void SettingRow(const char* label, const char* shown) {
+    for (const Row& r : kRows) {
+        if (r.id != RowId::Heading && std::string_view(r.label) == label) return DrawRow(r, shown);
+    }
+}
+
+void RestoreVideo() {
+    Settings s;
+    const Settings& now = Get();
+    s.join_ip = now.join_ip;
+    s.audio_output = now.audio_output;
+    s.pause_on_focus_loss = now.pause_on_focus_loss;
+    std::copy(std::begin(now.players), std::end(now.players), std::begin(s.players));
+    Get() = s;
+    g_display_held = false;
+    ApplyDisplay();
+    Save();
+}
 
 void SetTranslation(std::string (*translate)(std::string_view english)) { g_translate = translate; }
 
@@ -1106,19 +1136,70 @@ int OptionRow(const char* label, const char* value) {
     return step;
 }
 
-bool ButtonRow(const char* label) {
+// where the last button of this frame ended, to see whether it is what comes right above
+struct ButtonEnd {
+    ImGuiID window = 0;
+    int frame = -1;
+    float y = 0;
+};
+static ButtonEnd g_button_end;
+
+static bool BelowButton() {
+    const ButtonEnd& b = g_button_end;
+    return b.window == ImGui::GetCurrentWindow()->ID && b.frame == ImGui::GetFrameCount() && b.y == ImGui::GetCursorPosY();
+}
+
+void Gap() { ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::round(ImGui::GetFontSize() * 0.5f)); }
+
+void Note(const char* text) {
+    if (t_reading) return;
+    if (BelowButton()) Gap();
+    ImGui::TextUnformatted(text);
+}
+
+bool ButtonRow(const char* label, const char* shown, bool can) {
     if (t_reading) return false;
+    // rows and headings have room of their own, text and other buttons do not
+    float above = ImGui::GetCurrentWindow()->DC.PrevLineSize.y;
+    bool text_above = above > ImGui::GetFontSize() * 0.9f && above != ImGui::GetFrameHeight();
+    if (BelowButton() || text_above) Gap();
+    constexpr float kLeastEms = 8.0f;  // the footer's
     RowBox box = MeasureRow();
+    float em = ImGui::GetFontSize();
+    std::string text = Translate(shown ? shown : label);
+    ImVec2 letters = ImGui::CalcTextSize(text.c_str());
+    float indent = can ? std::round(box.row_h * 0.5f + em * 0.3f) : 0.0f;
+    ImVec2 size(std::min(std::max(letters.x + em * 1.5f, em * kLeastEms), box.row_w - indent), box.row_h);
+    float x = box.row_x + indent;
+    ImGui::SetCursorPosX(x);
+    ImVec2 at = ImGui::GetCursorScreenPos();
     ImGui::PushID(label);
-    bool picked = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, ImVec2(box.row_w, box.row_h));
-    const ImVec4& text = TextOn(Lit());
-    FillFocused();
-    ImGui::PushStyleColor(ImGuiCol_Text, text);
-    RowLabel(box, label);
+    if (!can) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImGui::GetStyle().DisabledAlpha);
+    for (ImGuiCol slot : {ImGuiCol_Header, ImGuiCol_HeaderHovered, ImGuiCol_HeaderActive}) {
+        ImGui::PushStyleColor(slot, ImVec4(0, 0, 0, 0));  // the box below is its background
+    }
+    bool picked = ImGui::Selectable("##row", false, ImGuiSelectableFlags_None, size);
+    ImGui::PopStyleColor(3);
+    bool lit = Lit();
+    if (can) {
+        ImVec2 end(at.x + size.x, at.y + size.y);
+        ImDrawList* list = ImGui::GetWindowDrawList();
+        list->AddRectFilled(at, end, ImGui::GetColorU32(lit ? ImGuiCol_ButtonHovered : ImGuiCol_Button));
+        list->AddRect(at, end, ImGui::GetColorU32(ImGuiCol_Border), 0, 0, ImGui::GetStyle().FrameBorderSize);
+    } else if (lit) {
+        FillFocused();
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, lit && can ? g_colors.heading : TextOn(lit));
+    float pad = can ? std::round((size.x - letters.x) * 0.5f) : ImGui::GetStyle().ItemInnerSpacing.x;
+    ImGui::SetCursorPos(ImVec2(x + std::max(pad, 0.0f), box.row_y));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(text.c_str());
     ImGui::PopStyleColor();
+    if (!can) ImGui::PopStyleVar();
     ImGui::PopID();
     EndRow(box);
-    return picked;
+    if (can) g_button_end = {ImGui::GetCurrentWindow()->ID, ImGui::GetFrameCount(), ImGui::GetCursorPosY()};
+    return picked && can;
 }
 
 bool IsOpen() { return g_open.load(std::memory_order_relaxed); }
@@ -1162,7 +1243,26 @@ void Draw(double fps) {
     UpdateCursor();
     if (IsOpen()) UpdateFocus();
     if (Get().fps_counter && !Hidden(RowId::FpsCounter)) DrawFpsCounter(fps);
-    if (IsOpen()) DrawPanel();
+    if (!IsOpen()) return;
+    // its letters are larger than what else is drawn over the game, and whole pixels too; it fits in the window
+    constexpr float kLarger = 1.2f;
+    constexpr float kRoom = 0.98f;
+    float fits = std::floor(std::min(io.DisplaySize.x / kPanelWide, io.DisplaySize.y / kPanelHigh) * kRoom);
+    float want = PanelTextPixels(io.DisplaySize.y) * kLarger;
+    if (!kGame.font && !kGame.picture_font) {
+        // ImGui's own font is made of pixels: as large as a game's would be, and sharp only at whole multiples
+        float own = ImGui::GetFont()->FontSize;
+        want *= 16.0f / own;
+        float times = std::min(std::round(want / own), std::floor(fits / own));
+        if (times >= 2) want = own * times;
+    }
+    float pixels = std::max(std::min(std::round(want), fits), 6.0f);
+    float others = io.FontGlobalScale;
+    io.FontGlobalScale = pixels / ImGui::GetFont()->FontSize;
+    ImGui::SetCurrentFont(ImGui::GetFont());  // it reads the scale
+    DrawPanel();
+    io.FontGlobalScale = others;
+    ImGui::SetCurrentFont(ImGui::GetFont());
 }
 
 // F10 is a system key, so Windows' menu key handling is kept away from it
