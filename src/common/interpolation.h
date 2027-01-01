@@ -57,9 +57,10 @@ public:
     bool See(const gpu::State& s, Sight& out) const;
     // it is where it was in the world a frame before. Asked once for each of the title's draws in the scene
     bool Still(const gpu::State& s);
-    // a replay draws into targets of its own, and samples those it has drawn
-    void TargetKey(const gpu::Surface& s, bool depth, uint64_t& key);
-    void Sample(uint32_t data, bool depth, uint64_t& key) const;
+    // A replay draws into targets of its own, and samples those it has drawn. Depth the game samples, its shadow map, is
+    // instead left as the kept frame had it: the next frame's goes to another copy. False for what needs no drawing again
+    bool TargetKey(const gpu::Surface& s, bool depth, uint64_t& key);
+    void Sample(uint32_t data, bool depth, uint64_t& key);
 
 private:
     using Rows = std::array<float, 16>;     // clip = rows * (x, y, z, 1), as both kinds of vertex shader have them
@@ -123,6 +124,14 @@ private:
         void Clear();
     };
 
+    // what a frame did with a shadow map, which the game draws every other frame only
+    struct ShadowMap {
+        uint64_t copy = 0;  // a bit of its key
+        bool drawn = false, sampled = false;
+        bool again = false;  // drawn once more after it was sampled: one copy can't hold both
+    };
+    ShadowMap& MapNow(uint32_t data);
+
     static void CopyLayout(const gpu::Assembled& from, gpu::Assembled& to);
     static uint64_t CameraKey(const gpu::State& s, bool program, std::array<float, 16>& port);
     int32_t FindCamera(const gpu::State& s, bool program);
@@ -154,6 +163,9 @@ private:
     float focus_ = 0;  // how far what is about the middle is, eased
     std::chrono::steady_clock::time_point focused_{};
     std::unordered_set<uint64_t> drawn_;  // targets this replay drew into
+    std::unordered_map<uint32_t, uint64_t> map_copy_;  // the depth ever sampled, by address, and its copy last drawn
+    std::unordered_map<uint32_t, ShadowMap> maps_now_, maps_kept_;  // of the frame under way and the one before
+    bool between_ = false;  // there are replays while the game draws
     uint32_t logged_ = 0;
 };
 

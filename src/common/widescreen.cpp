@@ -495,8 +495,7 @@ public:
     }
     void EndReplay() override { between_.EndReplay(); }
     bool TargetKey(const gpu::Surface& s, bool depth, uint64_t& key) override {
-        between_.TargetKey(s, depth, key);
-        return true;
+        return between_.TargetKey(s, depth, key);
     }
     void Sample(uint32_t data, bool depth, int, uint64_t& key, float&, bool&) override {
         between_.Sample(data, depth, key);

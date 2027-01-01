@@ -29,6 +29,7 @@ namespace {
 constexpr uint32_t kView = 2, kProjection = 3, kWorld = 256;  // State::transforms
 constexpr size_t kPositionRow = 150;  // State::vsc: x, y, z and w of the position, in all 12 of the game's programs
 constexpr uint64_t kReplayTarget = 1ull << 33;  // of a target's key, between its address and its size
+constexpr uint64_t kOtherCopy = 1ull << 63;     // of a shadow map's: over its height
 constexpr float kBeyond = 0.25f;  // of the way between two frames, on along it: for a time just before or after them
 constexpr uint32_t kSlowestDisplay = 75;        // no pictures between for one this slow
 
@@ -155,11 +156,14 @@ void Interpolator::Frame::Clear() {
 
 float Interpolator::Rate() {
     presents_++;
+    maps_kept_.swap(maps_now_);
+    maps_now_.clear();
     places_before_.swap(places_);
     places_.clear();
     std::sort(places_before_.begin(), places_before_.end(), [](const auto& a, const auto& b) { return a[3] < b[3]; });
     uint32_t hz = g_options.interpolation ? app::RefreshRate() : 0;
-    return hz > kSlowestDisplay ? float(hz) : 0;
+    between_ = hz > kSlowestDisplay;
+    return between_ ? float(hz) : 0;
 }
 
 void Interpolator::NumberDraw(uint32_t n) {
@@ -598,14 +602,45 @@ void Interpolator::BeginReplay(float t, uint32_t eye) {
     drawn_.clear();
 }
 
-void Interpolator::TargetKey(const gpu::Surface& s, bool depth, uint64_t& key) {
-    if (!replaying_) return;
-    key |= kReplayTarget;
-    drawn_.insert(uint64_t(mem::VirtualFromPhysical(s.data)) << 1 | (depth ? 1 : 0));
+Interpolator::ShadowMap& Interpolator::MapNow(uint32_t data) {
+    auto [it, first] = maps_now_.try_emplace(data);
+    if (first) it->second.copy = map_copy_[data];
+    return it->second;
 }
 
-void Interpolator::Sample(uint32_t data, bool depth, uint64_t& key) const {
-    if (replaying_ && drawn_.contains(uint64_t(data) << 1 | (depth ? 1 : 0))) key |= kReplayTarget;
+bool Interpolator::TargetKey(const gpu::Surface& s, bool depth, uint64_t& key) {
+    uint32_t data = mem::VirtualFromPhysical(s.data);
+    bool map = depth && map_copy_.contains(data);
+    if (!replaying_) {
+        if (!map) return true;
+        ShadowMap& m = MapNow(data);
+        // pictures of the frame before may still need the one it used
+        if (!m.drawn && between_) map_copy_[data] = m.copy ^= kOtherCopy;
+        m.drawn = true;
+        m.again |= m.sampled;
+        key |= m.copy;
+        return true;
+    }
+    if (map) {
+        auto kept = maps_kept_.find(data);
+        if (kept != maps_kept_.end() && kept->second.drawn && !kept->second.again) return false;
+    }
+    key |= kReplayTarget;
+    drawn_.insert(uint64_t(data) << 1 | (depth ? 1 : 0));
+    return true;
+}
+
+void Interpolator::Sample(uint32_t data, bool depth, uint64_t& key) {
+    if (replaying_ && drawn_.contains(uint64_t(data) << 1 | (depth ? 1 : 0))) {
+        key |= kReplayTarget;
+    } else if (depth && replaying_) {
+        auto kept = maps_kept_.find(data);
+        if (kept != maps_kept_.end()) key |= kept->second.copy;
+    } else if (depth) {
+        ShadowMap& m = MapNow(data);
+        m.sampled = true;
+        key |= m.copy;
+    }
 }
 
 }  // namespace interpolation

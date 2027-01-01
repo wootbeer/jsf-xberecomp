@@ -105,6 +105,11 @@
 - Checked on Linux with simulated scenes and a dummy renderer: placing,
   pacing at 120 to 240, and that the game keeps 60 when replays are too slow
   (they get only the render thread's free time). F3 captures turn it off.
+- The game draws its shadow map every other frame only (`0x22829`). With
+  replays its frames draw into two copies by turns, and a picture samples the
+  one its own frame had, which the next frame then can't be drawing over
+  (walls flickered). A replay doesn't draw the map again, unless the frame
+  drew it more than once.
 - With change 13 a picture may be up to a quarter of a frame before or after
   the two it is made of (`kBeyond`). Zooms were blended already, as the
   projection is in the matrices.
